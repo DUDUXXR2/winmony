@@ -8,7 +8,8 @@ from serial_receipt import tagged_command,completed_receipt
 from run_pc_isolated_fscrypt_probe import verified,ISO
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");ap.add_argument("--storage-trace",action="store_true");ap.add_argument("--runtime-candidate",type=Path);ap.add_argument("--account-owner",action="store_true");a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");ap.add_argument("--storage-trace",action="store_true");ap.add_argument("--runtime-candidate",type=Path);ap.add_argument("--account-owner",action="store_true");ap.add_argument("--virtgpu-candidate",type=Path,help="Only query actual Virgl guest capabilities; never equate this to rendered desktop");ap.add_argument("--virtgpu-venus",action="store_true",help="Check exposed Venus capset, not actual Vulkan rendering");a=ap.parse_args();
+    if a.virtgpu_venus and not a.virtgpu_candidate:raise RuntimeError("Venus test requires a capability probe")
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True);llvm=a.llvm.resolve(strict=True);repo=Path(__file__).resolve().parents[1]
     if any(x.drive.upper()!="D:" for x in (lab,qemu,llvm)):raise RuntimeError("D: only")
     runtime=lab/"runtime-probe"
@@ -23,9 +24,16 @@ def main():
     import shutil
     for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",chosen_runtime),("guest-display-bridge",bridge)):
         shutil.copy2(src,build/("input-"+name))
+    if a.virtgpu_candidate:
+        candidate=a.virtgpu_candidate.resolve(strict=True)
+        if not candidate.is_relative_to(lab):raise RuntimeError("VirtGPU candidate must be under lab")
+        shutil.copy2(candidate,build/"input-virtgpu-capabilities")
     if a.software_provision:shutil.copy2(repo/"compat/provision_droidmony_software_instance.sh",build/"input-provision.sh")
     iso=verified(lab/"images"/ISO);kernel=verified(lab/"images/alpine-direct-boot/vmlinuz-virt");initrd=verified(lab/"images/alpine-direct-boot/initramfs-virt")
     args=[str(qemu/"bin/qemu-system-aarch64.exe"),"-L",str(qemu/"share/qemu"),"-machine","virt","-accel","tcg,thread=multi,tb-size=128","-cpu","cortex-a76","-smp","2","-m","1024","-kernel",str(kernel),"-initrd",str(initrd),"-append","modules=loop,squashfs,sd-mod,usb-storage quiet console=tty0 console=ttyAMA0","-drive",f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={iso}","-device","virtio-scsi-pci","-device","scsi-cd,drive=cd","-drive",f"if=none,id=probe,format=raw,readonly=on,file=fat:{build.as_posix()}","-device","virtio-blk-pci,drive=probe","-device","virtio-gpu-pci","-display","none","-serial","stdio","-monitor","none","-nic","none","-no-reboot"]
+    if a.virtgpu_candidate:
+        args[args.index("virtio-gpu-pci")]="virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M" if a.virtgpu_venus else "virtio-gpu-gl-pci"
+        args[args.index("-display")+1]="egl-headless"
     proc=subprocess.Popen(args,cwd=lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     q=queue.Queue()
     def reader():
@@ -80,6 +88,17 @@ def main():
                 # the diagnostic runtime writes its actual result to stderr through the unique receipt.
                 if not re.search(r"(?m)^WMFS .*scope=bms nr=56 .*rc=-2\s*$",result):raise RuntimeError("Missing translated BMS syscall receipt")
                 print("WINMONY_SYNTHETIC_BMS_OPENAT_TRACE_PASS",flush=True)
+            if a.virtgpu_candidate:
+                receipt("modprobe virtio_gpu; sleep 4; echo WINMONY_VIRTGPU_KERNEL_EVIDENCE; dmesg | grep -iE 'virtio.*gpu|virgl|venus|drm|host visible|bar ' | tail -n 65; ls -l /dev/dri 2>&1; true",90)
+                evidence=receipt("timeout 25 /mnt/input-virtgpu-capabilities",90)
+                m=re.search(r"(?m)^WINMONY_VIRTGPU_CAPABILITIES_ACTUAL 3D=1 CAPSETS=0x([0-9a-f]+)\s*$",evidence)
+                if not m:raise RuntimeError("No actual guest 3D capability")
+                if a.virtgpu_venus and not(int(m[1],16)&(1<<4)):raise RuntimeError("Venus capset absent")
+                print("WINMONY_ISOLATED_VENUS_CAPABILITY_PASS_NOT_VULKAN_RENDER" if a.virtgpu_venus else "WINMONY_ISOLATED_VIRGL_CAPABILITY_PASS_NOT_DESKTOP_OR_HARDWARE_RENDER",flush=True)
+                send("poweroff")
+                if proc.wait(timeout=45)!=0:raise RuntimeError("Isolated virtgpu guest failed shutdown")
+                trusted=False;print("WINMONY_VIRTGPU_PROBE_EXIT_0",log,flush=True)
+                return 0
             display=receipt("modprobe virtio_gpu && test -c /dev/fb0 && timeout 30 /mnt/input-guest-display-bridge --self-test",90)
             if not re.search(r"(?m)^WINMONY_DISPLAY_PROTOCOL_SELFTEST_OK [0-9]+x[0-9]+\s*$",display):raise RuntimeError("Missing display protocol test marker")
             if a.require_vsync_pressure and not re.search(r"(?m)^WINMONY_VSYNC_BACKPRESSURE_PASS\s*$",display):raise RuntimeError("Missing actual VSYNC backpressure marker")
