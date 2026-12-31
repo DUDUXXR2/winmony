@@ -48,7 +48,7 @@ int main(void){
  printf("WINMONY_RENDER_TRACED pid=%d\n",p);seize_tasks(p);
  for(;;){int status;pid_t t=waitpid(-1,&status,__WALL);
   if(t<0&&errno==EINTR)continue;if(t<0)break;
-  if(WIFEXITED(status)||WIFSIGNALED(status)){if(t==p){printf("WINMONY_RENDER_EXIT status=%d\n",status);break;}continue;}
+  if(WIFEXITED(status)||WIFSIGNALED(status)){if(t==p){printf("WINMONY_RENDER_EXIT status=%d signal=%d\n",status,WIFSIGNALED(status)?WTERMSIG(status):0);return 0;}continue;}
   if(!WIFSTOPPED(status))continue;
   int sig=WSTOPSIG(status);unsigned event=(unsigned)status>>16;
   if(event){ptrace(PTRACE_CONT,t,NULL,NULL);continue;}
@@ -56,12 +56,13 @@ int main(void){
    struct A64Regs regs={0};struct iovec io={&regs,sizeof regs};siginfo_t info={0};
    int si=ptrace(PTRACE_GETSIGINFO,t,NULL,&info);
    if(!ptrace(PTRACE_GETREGSET,t,(void*)(uintptr_t)NT_PRSTATUS,&io)){
-    printf("WINMONY_RENDER_FATAL_SIGNAL=%d tid=%d si_code=%d info_rc=%d pc=0x%llx lr=0x%llx\n",sig,t,info.si_code,si,(unsigned long long)regs.pc,(unsigned long long)regs.x[30]);
+    printf("WINMONY_RENDER_OBSERVED_SIGNAL=%d tid=%d si_code=%d info_rc=%d pc=0x%llx lr=0x%llx fault_addr=0x%llx\n",sig,t,info.si_code,si,(unsigned long long)regs.pc,(unsigned long long)regs.x[30],(unsigned long long)(uintptr_t)info.si_addr);
     location(t,"pc",regs.pc);location(t,"lr",regs.x[30]);
    }else printf("WINMONY_RENDER_GETREGSET_FAILED errno=%d\n",errno);
-   /* Re-deliver the original signal and exit; no PTRACE_O_EXITKILL. */
+   /* Re-deliver the signal unchanged. SIGILL may be a handled CPU capability
+    * probe; continue observing until the original process really exits. */
    ptrace(PTRACE_CONT,t,NULL,(void*)(intptr_t)sig);
-   return 0;
+   continue;
   }
   ptrace(PTRACE_CONT,t,NULL,(void*)(intptr_t)sig);
  }return 1;

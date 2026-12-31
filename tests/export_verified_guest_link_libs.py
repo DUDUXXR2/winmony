@@ -17,15 +17,16 @@ def sha(p):
     with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--fat-repo",type=Path);ap.add_argument("--sevenzip",type=Path);ap.add_argument("--fscrypt-native",action="store_true",help="Export only original init and storage_daemon for local ABI/configuration diagnosis");a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--fat-repo",type=Path);ap.add_argument("--sevenzip",type=Path);ap.add_argument("--fscrypt-native",action="store_true",help="Export only original init and storage_daemon for local ABI/configuration diagnosis");ap.add_argument("--render-native", action="store_true", help="Export only actual RenderService caller from verified system partition");a=ap.parse_args()
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True)
     if lab.drive.upper()!="D:" or qemu.drive.upper()!="D:":raise RuntimeError("D: only")
     record=workflow.record("pc")
     root=lab/"winmony-data/pc/partitions"
     manifest=json.loads((root/"verified-images.json").read_text(encoding="utf-8"))
     if not record or not record.get("known_sample") or record["sha256"]!=manifest["source_sha256"] or manifest["profile"]!="pc":raise RuntimeError("Unverified source")
-    names=("init","storage_daemon") if a.fscrypt_native else NAMES
-    images=[x for x in manifest["images"] if x["name"] in (("system",) if a.fscrypt_native else ("system","vendor","sys_prod","chip_prod"))]
+    if a.fscrypt_native and a.render_native:raise RuntimeError("Choose one named export category")
+    names=("librender_service_base.z.so",) if a.render_native else ("init","storage_daemon") if a.fscrypt_native else NAMES
+    images=[x for x in manifest["images"] if x["name"] in (("system",) if (a.fscrypt_native or a.render_native) else ("system","vendor","sys_prod","chip_prod"))]
     if not images or not any(x["name"]=="system" for x in images):raise RuntimeError("System partition missing")
     tag=uuid.uuid4().hex[:12];out=lab/"firmware-link-inputs"/tag;out.mkdir(parents=True,exist_ok=False)
     # Writable vvfat directory mappings can crash QEMU while creating directories.
@@ -37,8 +38,10 @@ def main():
     signed_repo=inputs/"main/aarch64";signed_repo.mkdir(parents=True)
     for name in ("APKINDEX.tar.gz","dosfstools-4.2-r2.apk"):
         shutil.copy2(fat_repo/name,signed_repo/name)
-    raw=out/"exchange.img";size=(64 if a.fscrypt_native else 256)*1024**2
-    if shutil.disk_usage(lab).free<10*1024**3+512*1024**2+size:raise RuntimeError("D volume reserve insufficient for new FAT exchange")
+    raw=out/"exchange.img";size=(64 if (a.fscrypt_native or a.render_native) else 256)*1024**2
+    reserve=10*1024**3+256*1024**2 if a.render_native else 10*1024**3+512*1024**2
+    # Account for both raw file and maximum extracted size; original is untouched.
+    if shutil.disk_usage(lab).free<reserve+size*(2 if a.render_native else 1):raise RuntimeError("D volume reserve insufficient for new FAT exchange")
     qimg=qemu/"bin/qemu-img.exe"
     command_env=os.environ.copy();command_env["PATH"]=str(qemu/"bin")+os.pathsep+command_env.get("PATH","");command_env["TEMP"]=command_env["TMP"]=r"D:\ToolCache\Temp"
     subprocess.run([str(qimg),"create","-f","raw",str(raw),str(size)],env=command_env,check=True)
