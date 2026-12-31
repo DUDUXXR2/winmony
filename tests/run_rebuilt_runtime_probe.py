@@ -8,15 +8,18 @@ from serial_receipt import tagged_command,completed_receipt
 from run_pc_isolated_fscrypt_probe import verified,ISO
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");a=ap.parse_args()
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True);llvm=a.llvm.resolve(strict=True);repo=Path(__file__).resolve().parents[1]
     if any(x.drive.upper()!="D:" for x in (lab,qemu,llvm)):raise RuntimeError("D: only")
-    runtime=lab/"runtime-probe"; tag=uuid.uuid4().hex[:12];build=lab/"build"/("runtime-smoke-"+tag);build.mkdir(parents=True)
+    runtime=lab/"runtime-probe"
+    bridge=(a.display_bridge or runtime/"guest-display-bridge").resolve(strict=True)
+    if not bridge.is_relative_to(lab):raise RuntimeError("Candidate must be under the lab")
+    tag=uuid.uuid4().hex[:12];build=lab/"build"/("runtime-smoke-"+tag);build.mkdir(parents=True)
     env=os.environ.copy();env["TEMP"]=env["TMP"]=r"D:\ToolCache\Temp";env["PATH"]=str(qemu/"bin")+os.pathsep+str(llvm/"bin")+os.pathsep+env.get("PATH","")
-    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests/loader-smoke.S"),"-o",str(build/"hello.o")],env=env,check=True)
+    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests"/("bms-trace-smoke.S" if a.bms_trace else "loader-smoke.S")),"-o",str(build/"hello.o")],env=env,check=True)
     subprocess.run([str(llvm/"bin/ld.lld.exe"),"-static","-o",str(build/"hello"),str(build/"hello.o")],env=env,check=True)
     import shutil
-    for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",runtime/"msh-spm-bootstrap"),("guest-display-bridge",runtime/"guest-display-bridge")):
+    for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",runtime/("msh-bms-trace" if a.bms_trace else "msh-spm-bootstrap")),("guest-display-bridge",bridge)):
         shutil.copy2(src,build/("input-"+name))
     iso=verified(lab/"images"/ISO);kernel=verified(lab/"images/alpine-direct-boot/vmlinuz-virt");initrd=verified(lab/"images/alpine-direct-boot/initramfs-virt")
     args=[str(qemu/"bin/qemu-system-aarch64.exe"),"-L",str(qemu/"share/qemu"),"-machine","virt","-accel","tcg,thread=multi,tb-size=128","-cpu","cortex-a76","-smp","2","-m","1024","-kernel",str(kernel),"-initrd",str(initrd),"-append","modules=loop,squashfs,sd-mod,usb-storage quiet console=tty0 console=ttyAMA0","-drive",f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={iso}","-device","virtio-scsi-pci","-device","scsi-cd,drive=cd","-drive",f"if=none,id=probe,format=raw,readonly=on,file=fat:{build.as_posix()}","-device","virtio-blk-pci,drive=probe","-device","virtio-gpu-pci","-display","none","-serial","stdio","-monitor","none","-nic","none","-no-reboot"]
@@ -58,8 +61,14 @@ def main():
             result=receipt("/mnt/input-msh-spm-bootstrap /tmp/smoke /hello hello",90)
             if not re.search(r"(?m)^WINMONY_LOADER_OK\s*$",result):raise RuntimeError("Missing genuine ELF loader output")
             print("WINMONY_REBUILT_RUNTIME_EXECUTION_PASS",flush=True)
+            if a.bms_trace:
+                # No persistent runtime log directory is created for this synthetic launch;
+                # the diagnostic runtime writes its actual result to stderr through the unique receipt.
+                if not re.search(r"(?m)^WMFS .*scope=bms nr=56 .*rc=-2\s*$",result):raise RuntimeError("Missing translated BMS syscall receipt")
+                print("WINMONY_SYNTHETIC_BMS_OPENAT_TRACE_PASS",flush=True)
             display=receipt("modprobe virtio_gpu && test -c /dev/fb0 && timeout 30 /mnt/input-guest-display-bridge --self-test",90)
             if not re.search(r"(?m)^WINMONY_DISPLAY_PROTOCOL_SELFTEST_OK [0-9]+x[0-9]+\s*$",display):raise RuntimeError("Missing display protocol test marker")
+            if a.require_vsync_pressure and not re.search(r"(?m)^WINMONY_VSYNC_BACKPRESSURE_PASS\s*$",display):raise RuntimeError("Missing actual VSYNC backpressure marker")
             print("WINMONY_SYNTHETIC_GUEST_DISPLAY_PROTOCOL_PASS_NOT_DESKTOP",flush=True)
             send("poweroff");proc.wait(timeout=45);trusted=False
         finally:

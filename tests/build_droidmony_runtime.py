@@ -32,6 +32,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--llvm",type=pathlib.Path,required=True)
     p.add_argument("--lab",type=pathlib.Path,required=True)
+    p.add_argument("--trace-bms",action="store_true",help="Compile read-only syscall/signal diagnostic runtime, leaving the baseline untouched")
     a=p.parse_args(); llvm=a.llvm.resolve(strict=True); lab=a.lab.resolve(strict=True)
     if llvm.drive.upper()!="D:" or lab.drive.upper()!="D:":raise RuntimeError("D: paths required")
     bin=llvm/"bin"; clang=bin/"clang.exe"; cxx=bin/"clang++.exe"; lld=bin/"ld.lld.exe"; readobj=bin/"llvm-readobj.exe"; nm=bin/"llvm-nm.exe"
@@ -46,18 +47,21 @@ def main():
     def output(*args):
         return subprocess.check_output([str(x) for x in args],cwd=build,env=env,text=True,errors="replace")
     version=output(clang,"--version"); print(version,flush=True)
+    trace_source=ROOT/"compat/guest_bms_trace.cc"
     for unit in UNITS:
-        run(cxx,*FLAGS,"-c",SOURCE/(unit+".cc"),"-o",build/(unit+".o"))
+        source=trace_source if a.trace_bms and unit=="sys" else SOURCE/(unit+".cc")
+        run(cxx,*FLAGS,"-c",source,"-o",build/(unit+".o"))
     run(clang,"-target","aarch64-linux-gnu","-c",SOURCE/"entry.S","-o",build/"entry.o")
-    binary=build/"msh-spm-bootstrap"
+    binary=build/("msh-bms-trace" if a.trace_bms else "msh-spm-bootstrap")
     run(lld,"-static","--image-base=0x2000000000","-z","separate-code","-o",binary,build/"entry.o",*[build/(u+".o") for u in UNITS])
     headers=output(readobj,"--file-headers","--program-headers",binary); symbols=output(nm,"--defined-only","--format=posix",binary)
     if "PT_INTERP" in headers:raise RuntimeError("Unexpected dynamic interpreter")
     entry=elf_check(binary,symbols)
-    if entry<0x2000000000:raise RuntimeError("Unexpected runtime symbol address")
+    if entry!=0x2000010000:raise RuntimeError("Unexpected runtime symbol address")
     receipt={"compiler":version.splitlines()[0],"binary_sha256":sha(binary),"rt_entry":hex(entry),
              "source_sha256":{f.name:sha(f) for f in sorted(SOURCE.iterdir()) if f.suffix in (".cc",".h",".S")},
-             "guest_execution_verified":False}
+             "guest_execution_verified":False,"trace_bms":a.trace_bms}
+    if a.trace_bms:receipt["diagnostic_source_sha256"]=sha(trace_source)
     final=dest/binary.name
     if final.exists():raise RuntimeError("Existing runtime not overwritten; inspect "+str(binary))
     import shutil

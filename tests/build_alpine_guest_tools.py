@@ -9,6 +9,7 @@ def digest(p):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     for name in ("llvm","lab","sysroot"):ap.add_argument("--"+name,type=pathlib.Path,required=True)
+    ap.add_argument("--output-dir",type=pathlib.Path,help="Separate artifact directory beneath the lab, never overwrite running bridges")
     a=ap.parse_args(); llvm=a.llvm.resolve(strict=True);lab=a.lab.resolve(strict=True);sysroot=a.sysroot.resolve(strict=True)
     if any(p.drive.upper()!="D:" for p in (llvm,lab,sysroot)):raise RuntimeError("D: paths required")
     manifest=json.loads((sysroot/"winmony-sysroot-verified.json").read_text(encoding="utf-8"))
@@ -18,7 +19,9 @@ def main():
         if not p.is_relative_to(sysroot) or digest(p)!=sha:raise RuntimeError("Sysroot file changed: "+name)
     bin=llvm/"bin"; clang=bin/"clang.exe"; lld=bin/"ld.lld.exe"; readobj=bin/"llvm-readobj.exe"
     if not all(p.is_file() for p in (clang,lld,readobj)):raise RuntimeError("Missing LLVM tools")
-    dest=lab/"runtime-probe"; dest.mkdir(parents=True,exist_ok=True)
+    dest=(a.output_dir or lab/"runtime-probe").resolve()
+    if not dest.is_relative_to(lab) or dest==lab:raise RuntimeError("Output must be under the lab")
+    dest.mkdir(parents=True,exist_ok=True)
     build=lab/"build"/("alpine-bridges-"+uuid.uuid4().hex[:12]);build.mkdir(parents=True)
     env=os.environ.copy();env["PATH"]=str(bin)+os.pathsep+env.get("PATH","");env["TEMP"]=env["TMP"]=r"D:\ToolCache\Temp"
     def run(*args):subprocess.run([str(x) for x in args],check=True,cwd=build,env=env)

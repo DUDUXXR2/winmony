@@ -1,0 +1,45 @@
+"""Read-only BMS diagnostics, enabled only with a temporary QEMU data overlay."""
+BEFORE_INIT = r"""
+t=/sys/kernel/tracing/instances/winmony
+if [ ! -d /sys/kernel/tracing/instances ]; then mount -t tracefs nodev /sys/kernel/tracing 2>/dev/null || true; fi
+if mkdir "$t" 2>/dev/null && [ -e "$t/events/signal/signal_generate/filter" ]; then
+    if echo 64 > "$t/buffer_size_kb" && echo 'sig == 9 || sig == 15' > "$t/events/signal/signal_generate/filter" && echo 1 > "$t/events/signal/signal_generate/enable"; then
+        echo WINMONY_SIGNAL_TRACE_ENABLED
+    else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi
+else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi
+echo WINMONY_BEFORE_INIT_METADATA
+for p in /data/service/el1/public/profiles /data/service/el1/public/bms/bundle_manager_service; do
+    ls -ldn "/tmp/hmroot$p" || true
+    timeout 15 /mnt/msh-bms-trace /tmp/hmroot /system/bin/toybox toybox ls -ldn "$p" || true
+done
+"""
+AFTER_INIT = r"""(
+    umask 077
+    for i in $(seq 1 120); do
+        if pidof hilogd >/dev/null; then
+            timeout 1500 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'Rdb|RDB|Sqlite|SQLite|bmsdb|CreateTable|BmsRdb|BMSRdb|BundleMgrService|no such table|rebuild|BMSCommon|BMSInstaller|render_service/.*([Ee]xit|[Ww]atchdog|[Tt]imeout|[Rr]estart)|[Kk]ill.*foundation' 2>&1 | head -c 4194304 > /tmp/bms-init.log
+            [ "$(wc -c </tmp/bms-init.log)" -gt 2048 ] && break
+        fi
+        sleep 1
+    done
+) </dev/null >/tmp/bms-monitor.log 2>&1 &"""
+
+READ_ONLY_ACTIONS = {
+    "service_policy": """for f in /tmp/hmroot/system/etc/init/*foundation*.cfg /tmp/hmroot/system/etc/init/*render_service*.cfg; do test -f "$f" || continue; echo "$f"; grep -iE 'onrestart|restart |critical|timeout|start |stop |foundation|render_service' "$f" | head -n 45; done""",
+    "foundation_exit": r"""tr '<' '\n' < /tmp/run/kmsg | grep -Ei 'foundation|render_service' | grep -Ei 'exit|died|signal|timeout|restart|kill|watchdog|crash' | tail -n 60 | cut -c1-300""",
+    "service_signals": """grep '^WMSIG ' /tmp/run/rt.log | tail -n 50; if test -r /sys/kernel/tracing/instances/winmony/trace; then grep -E 'foundation|render_service|sa_main' /sys/kernel/tracing/instances/winmony/trace | tail -n 50; else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi""",
+    "bms_recent_calls": """grep '^WMFS ' /tmp/run/rt.log | tail -n 100""",
+    "bms_first_errors": """if test -r /tmp/bms-init.log; then grep -iE 'foundation/|bmsdb' /tmp/bms-init.log | grep -iE ' [EWF] |fail|error|rebuild|createTable' | head -n 110; else echo WINMONY_BMS_EARLY_LOG_UNAVAILABLE; fi""",
+    "bms_progress": """if test -r /tmp/bms-init.log; then grep -iE 'foundation/|bmsdb' /tmp/bms-init.log | tail -n 60; else echo WINMONY_BMS_EARLY_LOG_UNAVAILABLE; fi""",
+}
+
+def trace_bms_plan(lines):
+    result=list(lines)
+    matches=[i for i,line in enumerate(result) if line.startswith("env PATH=/system/bin:/bin:/sbin /mnt/msh-spm-bootstrap 1/tmp/hmroot")]
+    if len(matches)!=1:raise RuntimeError("Expected a single original init command")
+    i=matches[0]
+    if result[i+1]!="echo INIT_PID=$!":raise RuntimeError("Unexpected init sequence")
+    result[i]=result[i].replace("/mnt/msh-spm-bootstrap 1/tmp/hmroot","/mnt/msh-bms-trace 1/tmp/hmroot")
+    result.insert(i,BEFORE_INIT)
+    result.insert(i+3,AFTER_INIT)
+    return result
