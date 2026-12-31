@@ -78,6 +78,8 @@ def main():
             if a.account_db_trace:
                 if not re.search(r"(?m)^WMACCOUNTDB .*scope=account-db-kvdb nr=34 rc=-2\s*$",result):raise RuntimeError("Missing actual failed account mkdir metadata")
                 if not re.search(r"(?m)^WMACCOUNTDB .*scope=account-db-kvdb nr=34 rc=0\s*$",result):raise RuntimeError("Missing actual successful relative account mkdir metadata")
+                if not re.search(r"(?m)^WMACCOUNTDB .*scope=user-app-account-kvdb nr=34 rc=-2\s*$",result):raise RuntimeError("Missing actual per-user app-account KV mkdir metadata")
+                if re.search(r"(?m)^WMACCOUNTDB .*?/data/",result):raise RuntimeError("Dynamic account path must not appear in diagnostic")
                 receipt("test -d /tmp/smoke/data/service/el1/public/database/os_account_mgr_service/kvdb",30)
                 send("poweroff")
                 if proc.wait(timeout=45)!=0:raise RuntimeError("Isolated account DB trace guest failed shutdown")

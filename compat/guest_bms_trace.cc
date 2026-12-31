@@ -128,6 +128,19 @@ static const char *account_db_scope(const char *p) {
     if(account_under(p,"/data/service/el1/public/database/os_account_mgr_service"))return "account-db";
     if(account_under(p,"/data/service/el1/public/account"))return "account-dir";
     if(account_under(p,"/data/service/el1/public/for-all-app/account"))return "account-shared-dir";
+    // The original AccountMgr also constructs service/el2/<local-id>/account/app_account/database/.
+    // Never log the local identifier; accept only decimal path components.
+    static const char user_prefix[]="/data/service/el2/";
+    if(p&&pre(p,user_prefix)) {
+        const char *tail=p+sizeof(user_prefix)-1;int digits=0;
+        while(*tail>='0'&&*tail<='9'&&digits<10){++tail;++digits;}
+        if(digits&&*tail=='/') {
+            if(account_under(tail,"/account/app_account/database/kvdb"))return "user-app-account-kvdb";
+            if(account_under(tail,"/account/app_account/database"))return "user-app-account-db";
+            if(account_under(tail,"/account/app_account"))return "user-app-account";
+            if(account_under(tail,"/account"))return "user-account-dir";
+        }
+    }
     return nullptr;
 }
 static const char *account_db_at(i64 fd,const char *p) {
