@@ -48,5 +48,5 @@ def require_pc(exe):
 
 
 if __name__ == '__main__':
-    from desktop import LocalConfig
+    from local_config import LocalConfig
     require_pc(LocalConfig().executable())

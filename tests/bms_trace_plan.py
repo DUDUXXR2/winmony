@@ -8,6 +8,11 @@ if mkdir "$t" 2>/dev/null && [ -e "$t/events/signal/signal_generate/filter" ]; t
     else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi
 else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi
 echo WINMONY_BEFORE_INIT_METADATA
+for d in system vendor chip_prod sys_prod; do
+    for f in $(grep -lE '((stop|restart|reset) +foundation|/system/bin/render_service)' "$d"/etc/init/*.cfg 2>/dev/null); do
+        test -f "$f" || continue; echo "WINMONY_SERVICE_POLICY=$f"; grep -E '"name"|on-restart|onrestart|critical|restart |reset |stop |start |render_service|foundation|timeout' "$f" | cut -c1-240
+    done
+done
 for p in /data/service/el1/public/profiles /data/service/el1/public/bms/bundle_manager_service; do
     ls -ldn "/tmp/hmroot$p" || true
     timeout 15 /mnt/msh-bms-trace /tmp/hmroot /system/bin/toybox toybox ls -ldn "$p" || true
@@ -17,7 +22,8 @@ AFTER_INIT = r"""(
     umask 077
     for i in $(seq 1 120); do
         if pidof hilogd >/dev/null; then
-            timeout 1500 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'Rdb|RDB|Sqlite|SQLite|bmsdb|CreateTable|BmsRdb|BMSRdb|BundleMgrService|no such table|rebuild|BMSCommon|BMSInstaller|render_service/.*([Ee]xit|[Ww]atchdog|[Tt]imeout|[Rr]estart)|[Kk]ill.*foundation' 2>&1 | head -c 4194304 > /tmp/bms-init.log
+            timeout 1500 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'Rdb|RDB|Sqlite|SQLite|bmsdb|CreateTable|no such table|rebuild|BMSInstaller|render_service/|kill.*foundation' 2>&1 | head -c 4194304 > /tmp/bms-init.log
+            grep -q "CODE: -44" /tmp/bms-init.log && break
             [ "$(wc -c </tmp/bms-init.log)" -gt 2048 ] && break
         fi
         sleep 1
