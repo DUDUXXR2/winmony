@@ -25,7 +25,9 @@ def main():
     ap.add_argument('--storage-trace',action='store_true',help='Read-only storage path category and fscrypt ioctl result observation in a temporary snapshot')
     ap.add_argument('--account-owner-trace',action='store_true',help='Experimental upstream directory ownership metadata in a temporary snapshot')
     ap.add_argument("--original-fscrypt-config",nargs=3,type=pathlib.Path,metavar=("FSTAB_RECEIPT","STORAGE_CFG_RECEIPT","V1_TEST_LOG"),help="Enable real original encryption policy in an isolated v1-verified snapshot")
+    ap.add_argument("--original-fscrypt-early",action="store_true",help="Use original pre-init job to configure verified encryption before storage start")
     cli=ap.parse_args()
+    if cli.original_fscrypt_early and not cli.original_fscrypt_config:raise RuntimeError("Early phase needs exact verified original encryption configuration")
     if cli.original_fscrypt_config and not(cli.trace_bms and cli.storage_trace and cli.storage_only and cli.provision_complete):raise RuntimeError("Original encryption config requires explicit new isolated storage snapshot")
     if cli.account_owner_trace and not(cli.trace_bms and cli.storage_trace):raise RuntimeError('Account owner comparison requires trace-storage snapshot')
     if cli.storage_trace and not cli.trace_bms:raise RuntimeError('Storage trace requires temporary snapshot')
@@ -88,7 +90,7 @@ def main():
     if cli.upstream_pin_host_receipt:
         lines=pin_host_plan(lines,prepare_verified_pin_overlay(cfg.lab,cli.upstream_pin_host_receipt,record['sha256'],script.parent))
     if cli.original_fscrypt_config:
-        lines=verified_fscrypt_plan(lines,prepare_verified_fscrypt(cfg.lab,*cli.original_fscrypt_config,data_disk,record["sha256"],script.parent))
+        lines=verified_fscrypt_plan(lines,prepare_verified_fscrypt(cfg.lab,*cli.original_fscrypt_config,data_disk,record["sha256"],script.parent,early=cli.original_fscrypt_early))
     if cli.trace_bms:lines=trace_bms_plan(lines)
     if cli.storage_trace:lines=[line.replace('/mnt/msh-bms-trace','/mnt/msh-account-owner' if cli.account_owner_trace else '/mnt/msh-storage-trace') for line in lines]
     if cli.provision_complete:
@@ -233,6 +235,7 @@ def main():
             available["storage_boot_errors"] = r"""timeout 45 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 | grep -iE 'storage_daemon/|storage_manager/' | grep -iE 'fscrypt|key|user|crypt|prepare|activate|fail|error' | tail -n 140 | cut -c1-320"""
             available["huks_default_errors"] = r"""timeout 45 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 | grep -iE 'huks_service/' | grep -iE 'invalid|file|storage|12000004|error|fail' | tail -n 100 | cut -c1-280"""
             available["original_fscrypt_policy"] = """echo WINMONY_ORIGINAL_FSCRYPT_PARAM; timeout 10 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/param param get fscrypt.policy.config; echo WINMONY_REAL_DATA_MOUNT; grep ' /tmp/hmroot/data ' /proc/mounts; echo WINMONY_STORAGE_TRACE_FSCRYPT; grep '^WMFSCRYPT ' /tmp/run/rt.log | tail -n 70; true"""
+            available["original_fscrypt_directory_policies"] = "test -x /mnt/guest-fscrypt-policy-report && /mnt/guest-fscrypt-policy-report"
             available["virtual_userdata_metadata"] = """echo WINMONY_DATA_DEVICE_METADATA; awk '$2=="/tmp/hmroot/data" {print $1,$2,$3,$4}' /proc/mounts; ls -ldn /tmp/hmroot/dev/block /tmp/hmroot/dev/block/by-name /tmp/hmroot/dev/block/by-name/userdata 2>&1; echo WINMONY_ORIGINAL_USERDATA_LOOKUP; timeout 15 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/toybox toybox readlink -f /dev/block/by-name/userdata 2>&1; true"""
             available["account_owner_view"] = """echo WINMONY_PHYSICAL_ACCOUNT_DIRS; ls -ldn /tmp/hmroot/data/service/el1/public/account /tmp/hmroot/data/service/el1/public/database/os_account_mgr_service /tmp/hmroot/data/service/el1/public/huks_service /tmp/hmroot/data/service/el1/public/storage_daemon 2>&1; echo WINMONY_ORIGINAL_ACCOUNT_DIRS; timeout 20 /mnt/msh-storage-trace /tmp/hmroot /system/bin/toybox toybox ls -ldn /data/service/el1/public/account /data/service/el1/public/database/os_account_mgr_service /data/service/el1/public/huks_service /data/service/el1/public/storage_daemon 2>&1; true"""
             if cli.account_owner_trace:

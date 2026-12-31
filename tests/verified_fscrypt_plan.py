@@ -30,7 +30,31 @@ def verified_config(lab,receipt,rel,source):
     if not f.is_relative_to(receipt.parent/"configs") or sha(f)!=r["files"].get(rel):raise RuntimeError("Original config SHA mismatch")
     return f
 
-def prepare_verified_fscrypt(lab,firmware_receipt,storage_receipt,test_log,disk,source,output):
+def original_config_with_policy(raw,policy,early=False):
+    """Install the verified parameter in an original init job without changing service settings."""
+    if policy!=EXPECTED:raise RuntimeError("Unverified encryption policy")
+    obj=json.loads(raw)
+    jobs=[j for j in obj["jobs"] if j["name"]=="post-fs"]
+    if len(jobs)!=1 or jobs[0]["cmds"].count("start storage_daemon")!=1:raise RuntimeError("Original storage startup sequence changed")
+    command="setparam "+PARAM+" "+policy
+    needle='"start storage_daemon",'
+    if raw.count(needle)!=1 or PARAM in raw:raise RuntimeError("Unsafe or ambiguous config insertion")
+    expected=json.loads(raw)
+    if early:
+        # Prior post-fs test observed actual initial key setup before the parameter
+        # existed, although it was present later. Use the earlier native init phase.
+        if any(j["name"]=="pre-init" for j in expected["jobs"]):raise RuntimeError("Original pre-init job changed")
+        expected["jobs"].insert(0,{"name":"pre-init","cmds":[command]})
+        updated=json.dumps(expected,indent=4)+"\n"
+    else:
+        replacement='"'+command+'",\n                '+needle
+        updated=raw.replace(needle,replacement,1)
+        job=next(j for j in expected["jobs"] if j["name"]=="post-fs")
+        job["cmds"].insert(job["cmds"].index("start storage_daemon"),command)
+    if json.loads(updated)!=expected:raise RuntimeError("Original service settings modified")
+    return updated
+
+def prepare_verified_fscrypt(lab,firmware_receipt,storage_receipt,test_log,disk,source,output,early=False):
     # Verify the actual fresh v1-tested disk, not a pre-existing data volume.
     log=test_log.resolve(strict=True)
     if not log.is_relative_to(lab.parent) or not log.name.endswith(".log"):raise RuntimeError("Unexpected test log")
@@ -51,19 +75,9 @@ def prepare_verified_fscrypt(lab,firmware_receipt,storage_receipt,test_log,disk,
     policy=derive_policy(fstab.read_text(encoding="utf-8"))
     original=verified_config(lab,storage_receipt,CFG,source)
     raw=original.read_text(encoding="utf-8")
-    # Insertion deliberately retains original formatting and all service declarations.
-    obj=json.loads(raw)
-    jobs=[j for j in obj["jobs"] if j["name"]=="post-fs"]
-    if len(jobs)!=1 or jobs[0]["cmds"].count("start storage_daemon")!=1:raise RuntimeError("Original storage startup sequence changed")
-    command="setparam "+PARAM+" "+policy
-    needle='"start storage_daemon",'
-    if raw.count(needle)!=1 or PARAM in raw:raise RuntimeError("Unsafe or ambiguous config insertion")
-    replacement='"'+command+'",\n                '+needle
-    updated=raw.replace(needle,replacement,1)
-    check=json.loads(updated)
-    expected=json.loads(raw);job=next(j for j in expected["jobs"] if j["name"]=="post-fs");job["cmds"].insert(job["cmds"].index("start storage_daemon"),command)
-    if check!=expected:raise RuntimeError("Original service settings modified")
-    path=output/("storage-daemon-original-fscrypt-"+sha(original)[:12]+".cfg")
+    updated=original_config_with_policy(raw,policy,early)
+    suffix="-pre-init" if early else ""
+    path=output/("storage-daemon-original-fscrypt-"+sha(original)[:12]+suffix+".cfg")
     content=updated.encode("utf-8")
     if path.exists() and path.read_bytes()!=content:raise RuntimeError("Existing candidate differs")
     if not path.exists():path.write_bytes(content)
