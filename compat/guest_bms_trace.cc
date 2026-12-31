@@ -117,6 +117,41 @@ static i64 account_directory_owner(u64 *x,i64 rc) {
 }
 #endif
 
+#ifdef WINMONY_PROFILE_OWNER
+// Account DB directory metadata only. These labels contain no dynamic path,
+// file name, account identifier, value, or credential. Observe, never repair.
+static bool account_under(const char *p,const char *prefix) {
+    if(!p)return false; int n=strlen(prefix); return pre(p,prefix)&&(!p[n]||p[n]=='/');
+}
+static const char *account_db_scope(const char *p) {
+    if(account_under(p,"/data/service/el1/public/database/os_account_mgr_service/kvdb"))return "account-db-kvdb";
+    if(account_under(p,"/data/service/el1/public/database/os_account_mgr_service"))return "account-db";
+    if(account_under(p,"/data/service/el1/public/account"))return "account-dir";
+    if(account_under(p,"/data/service/el1/public/for-all-app/account"))return "account-shared-dir";
+    return nullptr;
+}
+static const char *account_db_at(i64 fd,const char *p) {
+    if(!p||!*p)return nullptr;
+    if(*p=='/')return account_db_scope(p);
+    char path[512];i64 n;
+    if(fd==-100) {n=sc(17,(u64)path,500);if(n<=1)return nullptr;--n;}
+    else if(fd>=0){char link[48]="/proc/self/fd/";*num(link+14,(u64)fd)=0;n=sc(N_readlinkat,-100,(u64)link,(u64)path,500);}
+    else return nullptr;
+    if(n<=0||n>500)return nullptr;path[n]=0;
+    n=back(path,n);if(n<=0||n>500)return nullptr;path[n]=0;
+    int l=strlen(p);if(n+l+2>=512)return nullptr;
+    if(path[n-1]!='/')path[n++]='/';memcpy(path+n,p,l+1);
+    return account_db_scope(path);
+}
+static void observe_account_db(u64 *x,i64 result) {
+    const u64 nr=x[8];
+    // All directory creation/ownership calls and failed path lookups only.
+    if(nr!=34&&nr!=53&&nr!=54&&!(result<0&&(nr==48||nr==56||nr==79||nr==291||nr==439)))return;
+    if(const char *scope=account_db_at((i64)(i32)x[0],(const char*)x[1]))
+        say("WMACCOUNTDB pid=%d uid=%d gid=%d scope=%s nr=%d rc=%d\n",(u64)mypid(),(u64)ids.e,(u64)ids.ge,scope,nr,result);
+}
+#endif
+
 extern "C" i64 rt_sys(u64 *x) {
     const u64 nr = x[8];
     // Record signal requests before dispatch, including self-directed termination.
@@ -149,6 +184,7 @@ extern "C" i64 rt_sys(u64 *x) {
     i64 result = upstream_rt_sys(x);
 #ifdef WINMONY_PROFILE_OWNER
     result = profile_owner(x, result);
+    observe_account_db(x,result);
 #endif
 #ifdef WINMONY_ACCOUNT_OWNER
     result = account_directory_owner(x,result);

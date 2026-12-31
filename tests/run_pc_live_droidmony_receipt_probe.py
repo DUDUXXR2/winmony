@@ -7,6 +7,7 @@ from storage_only_plan import storage_only_plan,native_display_plan
 from mesa_software_plan import prepare_mesa_software,mesa_stage_plan
 from bms_trace_plan import trace_bms_plan, READ_ONLY_ACTIONS
 from software_provision_plan import complete_provision_plan
+from checkpoint_restore import verified_checkpoint,sha256_file
 from pin_host_overlay import prepare_verified_pin_overlay, pin_host_plan
 from verified_fscrypt_plan import prepare_verified_fscrypt, verified_fscrypt_plan
 BASE=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(BASE))
@@ -17,6 +18,7 @@ def main():
     sys.stdout.reconfigure(errors='backslashreplace')
     ap=argparse.ArgumentParser(description='Run against a separately verified encrypted Winmony guest disk')
     ap.add_argument('--data-disk', required=True, type=pathlib.Path)
+    ap.add_argument('--restore-checkpoint-sha256', help='Explicit SHA256 of a private completed BMS checkpoint; require temporary overlay and preserve existing keys')
     ap.add_argument('--storage-only', action='store_true', help='Run original storage/HUKS/account diagnostics without graphics integration or desktop claims')
     ap.add_argument('--trace-bms',action='store_true',help='Run original init with read-only tracing and a temporary QEMU data write layer; do not change the persistent data disk')
     ap.add_argument('--memory-mib',type=int,help='Explicit guest memory while preserving host reserve')
@@ -30,10 +32,13 @@ def main():
     ap.add_argument("--original-fscrypt-early",action="store_true",help="Use original pre-init job to configure verified encryption before storage start")
     ap.add_argument("--native-display",action="store_true",help="Use real virtual display/input bridge and retain original firmware Vulkan, no external reference")
     ap.add_argument("--profile-owner",action="store_true",help="Use main original directory owner metadata candidate in an isolated BMS snapshot")
+    ap.add_argument("--account-db-trace-sha256",help="Select the explicitly staged and SHA256-verified original profile-owner account DB diagnostic runtime")
     ap.add_argument("--minutes",type=int,default=30,help="Observe original guest services for 1 to 120 minutes")
     ap.add_argument("--render-fault-trace",action="store_true",help="Observe the first real original RenderService fatal signal and re-deliver it unchanged")
     ap.add_argument('--mesa-software-display',type=pathlib.Path,help='Use independently verified real Mesa software native-buffer path in isolated original display snapshot')
     cli=ap.parse_args()
+    if cli.account_db_trace_sha256 and not(cli.restore_checkpoint_sha256 and cli.profile_owner):raise RuntimeError("Account DB candidate requires explicit checkpoint restore")
+    if cli.restore_checkpoint_sha256 and not(cli.trace_bms and cli.profile_owner and cli.native_display and cli.provision_complete and cli.mesa_software_display and cli.snapshot_temp_dir):raise RuntimeError('Checkpoint restore requires the verified original Mesa BMS snapshot route')
     if cli.mesa_software_display and not(cli.native_display and cli.trace_bms and cli.profile_owner and cli.provision_complete):raise RuntimeError('Mesa uses exact isolated original BMS route')
     if cli.render_fault_trace and not(cli.native_display and cli.trace_bms and cli.profile_owner and cli.provision_complete):raise RuntimeError("Render fault observation requires explicit isolated main native display comparison")
     if not 1<=cli.minutes<=120:raise RuntimeError("Observation duration outside safe range")
@@ -45,6 +50,9 @@ def main():
     if cli.storage_trace and not cli.trace_bms:raise RuntimeError('Storage trace requires temporary snapshot')
     if (cli.upstream_pin_host_receipt or cli.snapshot_temp_dir) and not cli.trace_bms:raise RuntimeError('Diagnostic overlay requires a temporary snapshot')
     if cli.provision_complete and not cli.trace_bms:raise RuntimeError('Complete instance validation requires a temporary snapshot')
+    if cli.restore_checkpoint_sha256:
+        session=workflow.STATE/'live-guest-session.json'
+        if session.exists() and json.loads(session.read_text(encoding='utf-8')).get('active'):raise RuntimeError('Existing original guest active; do not compete')
     cfg=LocalConfig();cfg.msh=cfg.lab/'runtime-probe'/'msh-spm-bootstrap';exe,args=cfg.command(mapped=True);root=cfg.lab/'winmony-data'/'pc'/'partitions'
     import hashlib
     direct=cfg.lab/'images'/'alpine-direct-boot'
@@ -65,10 +73,18 @@ def main():
         if mode not in ('erofs','ext4'):raise RuntimeError('Unrecognized filesystem')
         args+=['-drive',f'if=none,id=part{i},format=raw,readonly=on,file={p}','-device',f'virtio-blk-pci,drive=part{i}']
     data_disk=cli.data_disk.resolve(strict=True)
-    if data_disk.parent!=root.parent.resolve() or ',' in str(data_disk) or not re.fullmatch(r'winmony-desktop-data-fscrypt-[0-9a-f]{12}\.qcow2', data_disk.name):raise RuntimeError('Expected separately created encrypted virtual data disk; never mount the original')
+    if cli.restore_checkpoint_sha256:
+        data_disk=verified_checkpoint(cli.data_disk,cli.snapshot_temp_dir,{pathlib.Path(x).resolve().parent for x in configured_overflow().values()},cli.restore_checkpoint_sha256)
+    elif data_disk.parent!=root.parent.resolve() or ',' in str(data_disk) or not re.fullmatch(r'winmony-desktop-data-fscrypt-[0-9a-f]{12}\.qcow2', data_disk.name):raise RuntimeError('Expected separately created encrypted virtual data disk; never mount the original')
     if len(images)>23: raise RuntimeError('Unexpected device count')
     qi=json.loads(subprocess.check_output([str(cfg.qemu/'bin'/'qemu-img.exe'),'info','--output=json',str(data_disk)],env={**os.environ,'PATH':str(cfg.qemu/'bin')+os.pathsep+os.environ.get('PATH','')},text=True))
     if qi.get('format')!='qcow2' or qi.get('virtual-size')!=16*1024**3 or qi.get('backing-filename'):raise RuntimeError('Unexpected data disk format')
+    if cli.restore_checkpoint_sha256:
+        subprocess.run([str(cfg.qemu/'bin'/'qemu-img.exe'),'check','-q',str(data_disk)],env={**os.environ,'PATH':str(cfg.qemu/'bin')+os.pathsep+os.environ.get('PATH','')},check=True)
+        print('WINMONY_PRIVATE_CHECKPOINT_SHA_AND_QCOW2_VERIFIED',flush=True)
+    if cli.account_db_trace_sha256:
+        trace_runtime=cfg.lab/'runtime-probe'/'msh-bms-owner-account-db'
+        if (not re.fullmatch(r'[0-9a-f]{64}',cli.account_db_trace_sha256) or not trace_runtime.is_file() or trace_runtime.resolve(strict=True)!=trace_runtime or sha256_file(trace_runtime)!=cli.account_db_trace_sha256):raise RuntimeError('Unverified account DB trace candidate')
     if cli.trace_bms and not (cfg.lab/'runtime-probe'/('msh-account-owner' if cli.account_owner_trace else 'msh-storage-trace' if cli.storage_trace else 'msh-bms-owner' if cli.profile_owner else 'msh-bms-trace')).is_file():raise RuntimeError('Build diagnostic runtime first')
     snapshot=',snapshot=on' if cli.trace_bms else ''
     args+=['-drive',f'if=none,id=winmonydata,format=qcow2,file={data_disk}{snapshot}','-device','virtio-blk-pci,drive=winmonydata,serial=WINMONYDATA']
@@ -117,7 +133,9 @@ def main():
         # Before the original init, listen solely for matching original RenderService.
         lines.insert(idx[0], "timeout 300 /mnt/guest-render-fault-probe >/tmp/original-render-fault.log 2>&1 &")
     if cli.trace_bms:lines=trace_bms_plan(lines)
-    if cli.profile_owner:lines=[line.replace("/mnt/msh-bms-trace","/mnt/msh-bms-owner") for line in lines]
+    if cli.profile_owner:
+        owner_runtime="/mnt/msh-bms-owner-account-db" if cli.account_db_trace_sha256 else "/mnt/msh-bms-owner"
+        lines=[line.replace("/mnt/msh-bms-trace",owner_runtime) for line in lines]
     if cli.storage_trace:lines=[line.replace('/mnt/msh-bms-trace','/mnt/msh-account-owner' if cli.account_owner_trace else '/mnt/msh-storage-trace') for line in lines]
     if cli.provision_complete:
         import shutil
@@ -125,7 +143,7 @@ def main():
         dest=script.parent/src.name
         if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest()!=hashlib.sha256(src.read_bytes()).hexdigest():raise RuntimeError('Existing provisioning script changed')
         if not dest.exists():shutil.copy2(src,dest)
-        lines=complete_provision_plan(lines)
+        lines=complete_provision_plan(lines,restore=bool(cli.restore_checkpoint_sha256))
     if cli.snapshot_temp_dir:
         temporary=cli.snapshot_temp_dir.resolve(strict=True)
         approved={pathlib.Path(x).resolve().parent for x in configured_overflow().values()}
@@ -323,6 +341,9 @@ def main():
             print('PC_FILESYSTEM_PROBE_BLOCKED',str(e),flush=True);workflow.event('graphics','in_progress',f'系统服务探测：{str(e)[:250]}')
         finally:
             if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
+    if cli.restore_checkpoint_sha256:
+        if sha256_file(data_disk)!=cli.restore_checkpoint_sha256:raise RuntimeError('Private checkpoint changed; stop for diagnosis')
+        print('WINMONY_PRIVATE_CHECKPOINT_UNCHANGED',flush=True)
     print('PC_READONLY_MOUNTS',mount_ok,'ORIGINAL_INIT_PROBE_COMPLETED',init_probe_ok,'SERIAL_SYNCHRONIZED',not serial_broken,'SERVICES_FULLY_VERIFIED',services_ok,flush=True)
     return 0 if mount_ok and init_probe_ok and not serial_broken else 2
 if __name__=='__main__':raise SystemExit(main())

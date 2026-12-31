@@ -15,3 +15,9 @@ class TracePlanTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):trace_bms_plan(["echo INIT_PID=$!"])
     def test_readonly_no_service_control(self):
         self.assertFalse(any("param set" in v or "kill -" in v for v in READ_ONLY_ACTIONS.values()))
+
+    def test_account_db_observation_only_filters_metadata(self):
+        command=READ_ONLY_ACTIONS["account_db_calls"]
+        self.assertIn("^WMACCOUNTDB ",command)
+        self.assertNotIn("param set",command)
+        self.assertNotIn("/data/",command)

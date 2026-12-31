@@ -35,8 +35,11 @@ def main():
     p.add_argument("--trace-bms",action="store_true",help="Compile read-only syscall/signal diagnostic runtime, leaving the baseline untouched")
     p.add_argument("--trace-storage",action="store_true",help="Additional metadata-only file/fscrypt ioctl diagnostics")
     p.add_argument("--trace-account-owner",action="store_true",help="Experimental upstream directory ownership mapping for verified storage categories")
+    p.add_argument("--trace-profile-owner",action="store_true",help="Build the isolated original main profile-owner runtime with scoped account DB observations")
     p.add_argument("--output-dir",type=pathlib.Path,help="Separate candidate directory under the lab")
-    a=p.parse_args(); llvm=a.llvm.resolve(strict=True); lab=a.lab.resolve(strict=True)
+    a=p.parse_args();
+    if a.trace_profile_owner and (not a.trace_bms or a.trace_storage or a.trace_account_owner):raise RuntimeError("Profile owner requires only BMS trace")
+    llvm=a.llvm.resolve(strict=True); lab=a.lab.resolve(strict=True)
     if llvm.drive.upper()!="D:" or lab.drive.upper()!="D:":raise RuntimeError("D: paths required")
     bin=llvm/"bin"; clang=bin/"clang.exe"; cxx=bin/"clang++.exe"; lld=bin/"ld.lld.exe"; readobj=bin/"llvm-readobj.exe"; nm=bin/"llvm-nm.exe"
     for tool in (clang,cxx,lld,readobj,nm):
@@ -57,9 +60,10 @@ def main():
         source=trace_source if (a.trace_bms or a.trace_storage or a.trace_account_owner) and unit=="sys" else SOURCE/(unit+".cc")
         extra=["-DWINMONY_STORAGE_TRACE"] if (a.trace_storage or a.trace_account_owner) and unit=="sys" else []
         if a.trace_account_owner and unit=="sys":extra.append("-DWINMONY_ACCOUNT_OWNER")
+        if a.trace_profile_owner and unit=="sys":extra.append("-DWINMONY_PROFILE_OWNER")
         run(cxx,*FLAGS,*extra,"-c",source,"-o",build/(unit+".o"))
     run(clang,"-target","aarch64-linux-gnu","-c",SOURCE/"entry.S","-o",build/"entry.o")
-    binary=build/("msh-account-owner" if a.trace_account_owner else "msh-storage-trace" if a.trace_storage else "msh-bms-trace" if a.trace_bms else "msh-spm-bootstrap")
+    binary=build/("msh-account-owner" if a.trace_account_owner else "msh-storage-trace" if a.trace_storage else "msh-bms-owner" if a.trace_profile_owner else "msh-bms-trace" if a.trace_bms else "msh-spm-bootstrap")
     run(lld,"-static","--image-base=0x2000000000","-z","separate-code","-o",binary,build/"entry.o",*[build/(u+".o") for u in UNITS])
     headers=output(readobj,"--file-headers","--program-headers",binary); symbols=output(nm,"--defined-only","--format=posix",binary)
     if "PT_INTERP" in headers:raise RuntimeError("Unexpected dynamic interpreter")
@@ -67,7 +71,7 @@ def main():
     if entry!=0x2000010000:raise RuntimeError("Unexpected runtime symbol address")
     receipt={"compiler":version.splitlines()[0],"binary_sha256":sha(binary),"rt_entry":hex(entry),
              "source_sha256":{f.name:sha(f) for f in sorted(SOURCE.iterdir()) if f.suffix in (".cc",".h",".S")},
-             "guest_execution_verified":False,"trace_bms":a.trace_bms,"trace_storage":a.trace_storage,"trace_account_owner":a.trace_account_owner}
+             "guest_execution_verified":False,"trace_bms":a.trace_bms,"trace_storage":a.trace_storage,"trace_account_owner":a.trace_account_owner,"trace_profile_owner":a.trace_profile_owner}
     if a.trace_bms or a.trace_storage or a.trace_account_owner:receipt["diagnostic_source_sha256"]=sha(trace_source)
     final=dest/binary.name
     if final.exists():raise RuntimeError("Existing runtime not overwritten; inspect "+str(binary))

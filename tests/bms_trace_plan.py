@@ -56,6 +56,7 @@ READ_ONLY_ACTIONS = {
     "service_policy": """for f in /tmp/hmroot/system/etc/init/*foundation*.cfg /tmp/hmroot/system/etc/init/*render_service*.cfg; do test -f "$f" || continue; echo "$f"; grep -iE 'onrestart|restart |critical|timeout|start |stop |foundation|render_service' "$f" | head -n 45; done""",
     "foundation_exit": r"""tr '<' '\n' < /tmp/run/kmsg | grep -Ei 'foundation|render_service' | grep -Ei 'exit|died|signal|timeout|restart|kill|watchdog|crash' | tail -n 60 | cut -c1-300""",
     "service_signals": """grep '^WMSIG ' /tmp/run/rt.log | tail -n 50; if test -r /sys/kernel/tracing/instances/winmony/trace; then grep -E 'foundation|render_service|sa_main' /sys/kernel/tracing/instances/winmony/trace | tail -n 50; else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi""",
+    "account_db_calls": """echo WINMONY_ACCOUNT_DB_METADATA_ONLY; grep '^WMACCOUNTDB ' /tmp/run/rt.log | tail -n 120; true""",
     "bms_recent_calls": """grep '^WMFS ' /tmp/run/rt.log | tail -n 100""",
     "bms_first_errors": """if test -r /tmp/bms-init.log; then grep -iE 'foundation/|bmsdb' /tmp/bms-init.log | grep -iE ' [EWF] |fail|error|rebuild|createTable' | head -n 110; else echo WINMONY_BMS_EARLY_LOG_UNAVAILABLE; fi""",
     "bms_progress": """if test -r /tmp/bms-init.log; then grep -iE 'foundation/|bmsdb' /tmp/bms-init.log | tail -n 60; else echo WINMONY_BMS_EARLY_LOG_UNAVAILABLE; fi""",
