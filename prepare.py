@@ -30,6 +30,14 @@ def hash_file(path):
     with path.open('rb') as f:
         for b in iter(lambda:f.read(BLOCK),b''):h.update(b)
     return h.hexdigest()
+def filesystem_type(path):
+    with path.open('rb') as head:
+        b=head.read(4096)
+    if b[1024:1028]==bytes.fromhex('e2e1f5e0'):return 'erofs'
+    if b[1080:1082]==bytes.fromhex('53ef'):return 'ext4'
+    raise ValueError(f'Unrecognized filesystem header: {path.name}')
+
+
 def consume(f,n,sink=None,digest=None,report=None):
     while n:
         x=workflow.read_exact(f,min(BLOCK,n))
@@ -66,7 +74,7 @@ def main():
                 dest=data/(name+'.img')
                 if dest.exists():
                     if dest.stat().st_size!=n or hash_file(dest)!=expected:raise RuntimeError(f'现有 {name} 分区不一致，不覆盖')
-                    consume(f,n);done+=n;records.append({'name':name,'bytes':n,'sha256':expected,'path':str(dest)});workflow.event('rootfs','in_progress',f'{name} 已校验复用',done,total);continue
+                    consume(f,n);done+=n;records.append({'name':name,'bytes':n,'sha256':expected,'filesystem':filesystem_type(dest),'path':str(dest)});workflow.event('rootfs','in_progress',f'{name} 已校验复用',done,total);continue
                 if shutil.disk_usage(data).free<n+reserve:raise RuntimeError('可用空间低于 10 GiB 预留')
                 temp=data/(name+'.img.part')
                 if temp.exists():raise RuntimeError(f'存在未完成的 {name} 临时文件，请先核对上次任务')
@@ -78,8 +86,7 @@ def main():
                     if pct//5 != last: last=pct//5;workflow.event('rootfs','in_progress',f'正在提取 {name} · {done/1e9:.2f}/{total/1e9:.2f} GB',done,total)
                 with temp.open('xb') as out:consume(f,n,out,dg,advance);out.flush()
                 if temp.stat().st_size!=n or dg.hexdigest()!=expected:raise RuntimeError(f'{name} SHA256 不匹配，保留临时文件')
-                with temp.open('rb') as head:b=head.read(4096)
-                fs='erofs' if b[1024:1028]==bytes.fromhex('e2e1f5e0') else 'ext4' if b[1080:1082]==bytes.fromhex('53ef') else 'unknown'
+                fs=filesystem_type(temp)
                 os.replace(temp,dest);records.append({'name':name,'bytes':n,'sha256':expected,'filesystem':fs,'path':str(dest)})
                 workflow.event('rootfs','in_progress',f'{name} {fs} 镜像哈希与 OTA 分区表一致',done,total)
             if f.read(1):raise RuntimeError('Unexpected trailing data')

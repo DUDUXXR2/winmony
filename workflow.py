@@ -26,15 +26,10 @@ def stage_snapshot():
     for e in events(): current[e['stage']]=e
     return current
 def init_verified():
+    """A fresh host has no local execution evidence; never inherit ready states."""
     if LOG.exists():return
-    event('arm64','complete','QEMU TCG ARM64 ELF 实测执行，退出码 0')
-    event('guest','complete','Alpine Linux 7.3.9 ARM64 完整启动，uname -m=aarch64')
-    event('runtime','complete','公开 Droidmony msh 编译，实际客体执行显示用法；只读测试目录映射成功')
-    event('loader','pending','下一步：运行时加载独立静态 ARM64 程序验证')
-    event('rootfs','pending','待构建合法导入的鸿蒙运行环境；固件不内置')
-    event('graphics','pending','待完成 Intel/虚拟图形、输入及音频桥接')
-    event('desktop','pending','未通过实际鸿蒙桌面启动')
-    event('sharing','pending','仅验证过测试客体只读映射；双向互通待验证')
+    for stage,_ in STAGES:
+        event(stage,'pending','Prior checkpoint is not local test evidence; verification pending.')
 
 def read_exact(f,n):
     b=f.read(n)
