@@ -17,14 +17,15 @@ def sha(p):
     with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--fat-repo",type=Path);ap.add_argument("--sevenzip",type=Path);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--fat-repo",type=Path);ap.add_argument("--sevenzip",type=Path);ap.add_argument("--fscrypt-native",action="store_true",help="Export only original init and storage_daemon for local ABI/configuration diagnosis");a=ap.parse_args()
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True)
     if lab.drive.upper()!="D:" or qemu.drive.upper()!="D:":raise RuntimeError("D: only")
     record=workflow.record("pc")
     root=lab/"winmony-data/pc/partitions"
     manifest=json.loads((root/"verified-images.json").read_text(encoding="utf-8"))
     if not record or not record.get("known_sample") or record["sha256"]!=manifest["source_sha256"] or manifest["profile"]!="pc":raise RuntimeError("Unverified source")
-    images=[x for x in manifest["images"] if x["name"] in ("system","vendor","sys_prod","chip_prod")]
+    names=("init","storage_daemon") if a.fscrypt_native else NAMES
+    images=[x for x in manifest["images"] if x["name"] in (("system",) if a.fscrypt_native else ("system","vendor","sys_prod","chip_prod"))]
     if not images or not any(x["name"]=="system" for x in images):raise RuntimeError("System partition missing")
     tag=uuid.uuid4().hex[:12];out=lab/"firmware-link-inputs"/tag;out.mkdir(parents=True,exist_ok=False)
     # Writable vvfat directory mappings can crash QEMU while creating directories.
@@ -36,7 +37,7 @@ def main():
     signed_repo=inputs/"main/aarch64";signed_repo.mkdir(parents=True)
     for name in ("APKINDEX.tar.gz","dosfstools-4.2-r2.apk"):
         shutil.copy2(fat_repo/name,signed_repo/name)
-    raw=out/"exchange.img";size=256*1024**2
+    raw=out/"exchange.img";size=(64 if a.fscrypt_native else 256)*1024**2
     if shutil.disk_usage(lab).free<10*1024**3+512*1024**2+size:raise RuntimeError("D volume reserve insufficient for new FAT exchange")
     qimg=qemu/"bin/qemu-img.exe"
     command_env=os.environ.copy();command_env["PATH"]=str(qemu/"bin")+os.pathsep+command_env.get("PATH","");command_env["TEMP"]=command_env["TMP"]=r"D:\ToolCache\Temp"
@@ -52,7 +53,7 @@ def main():
     srcs={};lines=["#!/bin/sh","set -eu","set -o pipefail","mkdir -p /tmp/parts /tmp/export",
          "test -b /dev/vdb",
          "test \"$(cat /sys/block/vdb/serial 2>/dev/null || cat /sys/block/vdb/device/serial)\" = WMEXPORT",
-         "test \"$(cat /sys/block/vdb/size)\" = 524288",
+         f"test \"$(cat /sys/block/vdb/size)\" = {size//512}",
          "test -z \"$(blkid /dev/vdb 2>/dev/null || true)\"",
          "apk add --no-network --repository /mnt/main dosfstools",
          "mkfs.fat -F 32 -n WMEXPORT /dev/vdb",
@@ -75,7 +76,7 @@ def main():
         " for sub in \"$volume\" \"$volume/$(basename \"$volume\")\"; do",
         "  for dir in \"$sub/lib64\" \"$sub/lib\" \"$sub/bin\"; do",
         "   [ -d \"$dir\" ] || continue",
-        "   for name in "+" ".join(NAMES)+"; do",
+        "   for name in "+" ".join(names)+"; do",
         "    find \"$dir\" -maxdepth 4 -name \"$name\" \\( -type f -o -type l \\) | while IFS= read -r path; do",
         "      resolved=$(readlink -f \"$path\") || continue; [ -f \"$resolved\" ] || continue",
         "      case \"$resolved\" in \"$volume\"/*) ;; *) echo WINMONY_SKIP_OUTSIDE_IMAGE; continue;; esac",
@@ -153,7 +154,7 @@ def main():
     os.rename(libs,out/"libs")
     for rel,expected in remote.items():
         p=(out/"libs"/rel).resolve(strict=True)
-        if not p.is_relative_to((out/"libs").resolve()) or p.name not in NAMES or sha(p)!=expected:raise RuntimeError("Exported link input mismatch: "+rel)
+        if not p.is_relative_to((out/"libs").resolve()) or p.name not in names or sha(p)!=expected:raise RuntimeError("Exported link input mismatch: "+rel)
     receipt_path=out/"verified-export.json"
     receipt_path.write_text(json.dumps({"source_sha256":record["sha256"],"files":remote,"serial_log":str(log)},indent=2)+"\n",encoding="utf-8")
     print("WINMONY_LOCAL_LINK_INPUTS_VERIFIED",receipt_path,flush=True)

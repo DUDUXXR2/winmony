@@ -107,6 +107,7 @@ def main():
  ap=argparse.ArgumentParser(description=__doc__)
  ap.add_argument("--lab",type=pathlib.Path,required=True)
  ap.add_argument("--qemu",type=pathlib.Path,required=True)
+ ap.add_argument("--v1-probe",type=pathlib.Path,help="Explicit verified static ARM64 probe for an additional v1 policy test on the new disk")
  a=ap.parse_args()
  lab=a.lab.resolve(strict=True); qemu=a.qemu.resolve(strict=True)
  if lab.drive.upper()!="D:" or qemu.drive.upper()!="D:":raise RuntimeError("Lab and QEMU must be on D:")
@@ -119,7 +120,15 @@ def main():
  img=qemu/"bin/qemu-img.exe"; exe=qemu/"bin/qemu-system-aarch64.exe"
  if not(img.is_file() and exe.is_file()):raise RuntimeError("Missing QEMU executables")
  if any("," in str(p) for p in (disk,offline,iso,kernel,initrd)):raise RuntimeError("Comma in QEMU device path")
- script=offline/f"fscrypt-probe-{tag}.sh"; script.write_text(GUEST,encoding="utf-8",newline="\n")
+ guest=GUEST
+ if a.v1_probe:
+  candidate=a.v1_probe.resolve(strict=True)
+  if not candidate.is_relative_to(lab) or candidate.name!="guest-fscrypt-v1-probe":raise RuntimeError("Expected verified isolated v1 binary under lab")
+  artifact=f"fscrypt-v1-probe-{tag}"; shutil.copy2(candidate,offline/artifact)
+  needle="rm -f \"$key\" \"$plain\"\nprintf"
+  if guest.count(needle)!=1:raise RuntimeError("Missing exact v2 completion boundary")
+  guest=guest.replace(needle,"rm -f \"$key\" \"$plain\"\ncp /mnt/"+artifact+" /tmp/guest-fscrypt-v1-probe\nchmod 0700 /tmp/guest-fscrypt-v1-probe\n/tmp/guest-fscrypt-v1-probe /tmp/wmdata\nprintf",1)
+ script=offline/f"fscrypt-probe-{tag}.sh"; script.write_text(guest,encoding="utf-8",newline="\n")
  log=lab/"fscrypt-probe"/f"fscrypt-{tag}.serial.log"
  env=os.environ.copy(); env["PATH"]=str(qemu/"bin")+os.pathsep+env.get("PATH",""); env["TEMP"]=env["TMP"]=r"D:\ToolCache\Temp"
  if disk.exists():raise RuntimeError("Refusing to reuse existing disk")
@@ -180,6 +189,7 @@ def main():
    result=receipt("sh /mnt/"+script.name,480)
    for marker in ("WINMONY_FSCRYPT_POLICY_SET","WINMONY_FSCRYPT_WRITE_READ_VERIFIED","WINMONY_FSCRYPT_LOCKED_READ_DENIED","WINMONY_FSCRYPT_UNLOCK_READ_VERIFIED","WINMONY_FSCRYPT_TEST_PASS"):
     if not re.search(r"(?m)^"+marker+r"[ ]*$",result):raise RuntimeError("Missing actual guest result: "+marker)
+   if a.v1_probe and not all(re.search(r"(?m)^"+m+r"$",result) for m in ("WINMONY_FSCRYPT_V1_POLICY_VERIFIED","WINMONY_FSCRYPT_V1_LOCKED_READ_DENIED","WINMONY_FSCRYPT_V1_RESTORED_READ_VERIFIED","WINMONY_FSCRYPT_V1_PASS")):raise RuntimeError("Missing actual v1 policy or lock/read result")
    send("poweroff");proc.wait(timeout=45);trusted=False
   finally:
    if proc.poll() is None:
