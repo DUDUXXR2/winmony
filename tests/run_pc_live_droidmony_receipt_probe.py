@@ -132,7 +132,7 @@ def main():
         if len(idx)!=1:raise RuntimeError("Expected original init boundary")
         # Before the original init, listen solely for matching original RenderService.
         lines.insert(idx[0], "timeout 300 /mnt/guest-render-fault-probe >/tmp/original-render-fault.log 2>&1 &")
-    if cli.trace_bms:lines=trace_bms_plan(lines)
+    if cli.trace_bms:lines=trace_bms_plan(lines,scene_monitor=bool(cli.restore_checkpoint_sha256))
     if cli.profile_owner:
         owner_runtime="/mnt/msh-bms-owner-account-db" if cli.account_db_trace_sha256 else "/mnt/msh-bms-owner"
         lines=[line.replace("/mnt/msh-bms-trace",owner_runtime) for line in lines]
