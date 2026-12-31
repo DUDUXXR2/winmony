@@ -82,6 +82,41 @@ static bool fscrypt_ioctl(u64 *x) {
 }
 #endif
 
+#ifdef WINMONY_ACCOUNT_OWNER
+// Droidmony's directory ownership model (user.droidmony.owner), restricted to
+// observed original account/storage categories. No permission or key-policy changes.
+static i64 account_directory_owner(u64 *x,i64 rc) {
+    const u64 nr=x[8];const bool by_fd=nr==55||nr==80;const bool write=nr==54||nr==55;
+    if(rc||(!write&&nr!=79&&nr!=80))return rc;
+    St *st=write?nullptr:(St*)x[by_fd?1:2];
+    if(st&&(st->mode&0170000)!=0040000)return rc;
+    const char *path_arg=by_fd?nullptr:(const char*)x[1];
+    if(!storage_fd_scope((i64)x[0],path_arg))return rc;
+    i64 fd=(i64)x[0];bool opened=false;
+    if(!by_fd) {
+        if(!path_arg||!*path_arg)return rc;
+        Path path;if(tr(path_arg,path))return rc;
+        fd=sc(N_openat,x[0],(u64)path.p,0x80000|0x8000|0x4000);
+        if(fd<0)return rc; opened=true;
+    }
+    alignas(8) u8 buf[128];St *actual=(St*)buf;
+    if(!sc(N_fstat,fd,(u64)buf)&&(actual->mode&0170000)==0040000&&actual->uid==real_uid()
+       && (!st||(actual->ino==st->ino&&actual->dev==st->dev))) {
+        static const char key[]="user.droidmony.owner";
+        u32 pair[2]={0,0};i64 n=sc(10,fd,(u64)key,(u64)pair,8);
+        if(write&&(n==-61||n==8)) {
+            u32 u=x[by_fd?1:2],g=x[by_fd?2:3];
+            if(u!=~0u)pair[0]=u;if(g!=~0u)pair[1]=g;
+            rc=sc(7,fd,(u64)key,(u64)pair,8,0);
+            say("WMOWNER pid=%d nr=%d rc=%d\n",(u64)mypid(),nr,rc);
+        } else if(write)rc=n<0?n:-5;
+        else if(n==8){st->uid=pair[0];st->gid=pair[1];}
+    }
+    if(opened)sc(N_close,fd);
+    return rc;
+}
+#endif
+
 extern "C" i64 rt_sys(u64 *x) {
     const u64 nr = x[8];
     // Record signal requests before dispatch, including self-directed termination.
@@ -114,6 +149,9 @@ extern "C" i64 rt_sys(u64 *x) {
     i64 result = upstream_rt_sys(x);
 #ifdef WINMONY_PROFILE_OWNER
     result = profile_owner(x, result);
+#endif
+#ifdef WINMONY_ACCOUNT_OWNER
+    result = account_directory_owner(x,result);
 #endif
     if (scope) {
         // Only scope and numeric metadata. Do not record bundle names or file contents.

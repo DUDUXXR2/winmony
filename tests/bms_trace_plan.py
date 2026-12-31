@@ -30,7 +30,29 @@ AFTER_INIT = r"""(
     done
 ) </dev/null >/tmp/bms-monitor.log 2>&1 &"""
 
+# Capture first account/storage errors before the small global hilog ring overwrites them.
+# No key/token/password fields, files, payloads or external services are used.
+ACCOUNT_MONITOR = r"""(
+    umask 077
+    for i in $(seq 1 48); do
+        if pidof hilogd >/dev/null; then
+            if test -e /tmp/account-init.log && test "$(wc -c </tmp/account-init.log)" -ge 1048576; then break; fi
+            printf 'WINMONY_ACCOUNT_SAMPLE=%s\n' "$i" >>/tmp/account-init.log
+            timeout 10 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 |
+                grep -iE 'accountmgr/|storage_daemon/|storage_manager/' |
+                grep -iE 'init|create|activate|prepare|GetOsAccountType|tee|kvstore|fscrypt|keymanager|userId|accounttype|4194355|4194349|4194336|fail|error' |
+                grep -viE 'password|passcode|token|secret|credential|key value|key material' |
+                head -c 65536 >>/tmp/account-init.log
+            printf '\n' >>/tmp/account-init.log
+        fi
+        sleep 8
+    done
+) </dev/null >/tmp/account-monitor.log 2>&1 &"""
+
 READ_ONLY_ACTIONS = {
+    "account_init_early": """if test -r /tmp/account-init.log; then echo WINMONY_ACCOUNT_FIRST_SAMPLES; grep -iE 'accountmgr/|storage_daemon/|storage_manager/' /tmp/account-init.log | head -n 130 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
+    "account_init_type": """if test -r /tmp/account-init.log; then grep -iE 'GetOsAccountType|TEE|accountType|4194355|Create.*Account|Init.*Account|PrepareUser|ActivateUser' /tmp/account-init.log | awk '!seen[$0]++' | head -n 100 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
+    "account_init_latest": """if test -r /tmp/account-init.log; then grep -iE 'accountmgr/|storage_daemon/|storage_manager/' /tmp/account-init.log | tail -n 90 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
     "service_policy": """for f in /tmp/hmroot/system/etc/init/*foundation*.cfg /tmp/hmroot/system/etc/init/*render_service*.cfg; do test -f "$f" || continue; echo "$f"; grep -iE 'onrestart|restart |critical|timeout|start |stop |foundation|render_service' "$f" | head -n 45; done""",
     "foundation_exit": r"""tr '<' '\n' < /tmp/run/kmsg | grep -Ei 'foundation|render_service' | grep -Ei 'exit|died|signal|timeout|restart|kill|watchdog|crash' | tail -n 60 | cut -c1-300""",
     "service_signals": """grep '^WMSIG ' /tmp/run/rt.log | tail -n 50; if test -r /sys/kernel/tracing/instances/winmony/trace; then grep -E 'foundation|render_service|sa_main' /sys/kernel/tracing/instances/winmony/trace | tail -n 50; else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi""",
@@ -48,4 +70,5 @@ def trace_bms_plan(lines):
     result[i]=result[i].replace("/mnt/msh-spm-bootstrap 1/tmp/hmroot","/mnt/msh-bms-trace 1/tmp/hmroot")
     result.insert(i,BEFORE_INIT)
     result.insert(i+3,AFTER_INIT)
+    result.insert(i+4,ACCOUNT_MONITOR)
     return result

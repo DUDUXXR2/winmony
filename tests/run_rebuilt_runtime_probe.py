@@ -8,17 +8,17 @@ from serial_receipt import tagged_command,completed_receipt
 from run_pc_isolated_fscrypt_probe import verified,ISO
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");ap.add_argument("--storage-trace",action="store_true");ap.add_argument("--runtime-candidate",type=Path);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");ap.add_argument("--storage-trace",action="store_true");ap.add_argument("--runtime-candidate",type=Path);ap.add_argument("--account-owner",action="store_true");a=ap.parse_args()
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True);llvm=a.llvm.resolve(strict=True);repo=Path(__file__).resolve().parents[1]
     if any(x.drive.upper()!="D:" for x in (lab,qemu,llvm)):raise RuntimeError("D: only")
     runtime=lab/"runtime-probe"
-    chosen_runtime=(a.runtime_candidate or runtime/("msh-storage-trace" if a.storage_trace else "msh-bms-trace" if a.bms_trace else "msh-spm-bootstrap")).resolve(strict=True)
+    chosen_runtime=(a.runtime_candidate or runtime/("msh-account-owner" if a.account_owner else "msh-storage-trace" if a.storage_trace else "msh-bms-trace" if a.bms_trace else "msh-spm-bootstrap")).resolve(strict=True)
     if not chosen_runtime.is_relative_to(lab):raise RuntimeError("Runtime candidate must be under lab")
     bridge=(a.display_bridge or runtime/"guest-display-bridge").resolve(strict=True)
     if not bridge.is_relative_to(lab):raise RuntimeError("Candidate must be under the lab")
     tag=uuid.uuid4().hex[:12];build=lab/"build"/("runtime-smoke-"+tag);build.mkdir(parents=True)
     env=os.environ.copy();env["TEMP"]=env["TMP"]=r"D:\ToolCache\Temp";env["PATH"]=str(qemu/"bin")+os.pathsep+str(llvm/"bin")+os.pathsep+env.get("PATH","")
-    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests"/("storage-trace-smoke.S" if a.storage_trace else "bms-trace-smoke.S" if a.bms_trace else "loader-smoke.S")),"-o",str(build/"hello.o")],env=env,check=True)
+    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests"/("account-owner-smoke.S" if a.account_owner else "storage-trace-smoke.S" if a.storage_trace else "bms-trace-smoke.S" if a.bms_trace else "loader-smoke.S")),"-o",str(build/"hello.o")],env=env,check=True)
     subprocess.run([str(llvm/"bin/ld.lld.exe"),"-static","-o",str(build/"hello"),str(build/"hello.o")],env=env,check=True)
     import shutil
     for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",chosen_runtime),("guest-display-bridge",bridge)):
@@ -61,9 +61,15 @@ def main():
         try:
             wait(lambda s:True if "localhost login:" in s else None,180);send("root");wait(lambda s:True if "localhost:~#" in s else None,60);trusted=True
             receipt("mkdir -p /mnt /tmp/smoke && mount -o ro /dev/vda1 /mnt && cp /mnt/input-hello /tmp/smoke/hello && chmod 0755 /tmp/smoke/hello",60)
+            if a.account_owner:receipt("mkdir -p /tmp/smoke/data/service/el1/public/account && chmod 0750 /tmp/smoke/data/service/el1/public/account",30)
             result=receipt("/mnt/input-msh-spm-bootstrap /tmp/smoke /hello hello",90)
             if not re.search(r"(?m)^WINMONY_LOADER_OK\s*$",result):raise RuntimeError("Missing genuine ELF loader output")
             print("WINMONY_REBUILT_RUNTIME_EXECUTION_PASS",flush=True)
+            if a.account_owner:
+                if not re.search(r"(?m)^WMOWNER .* nr=54 rc=0\s*$",result):raise RuntimeError("Missing actual owner metadata operation")
+                actual=receipt("test \"$(stat -c '%u:%g:%a' /tmp/smoke/data/service/el1/public/account)\" = 0:0:750 && echo WINMONY_PHYSICAL_OWNER_AND_MODE_UNCHANGED",30)
+                if "WINMONY_PHYSICAL_OWNER_AND_MODE_UNCHANGED" not in actual:raise RuntimeError("Physical owner/mode changed")
+                print("WINMONY_SYNTHETIC_ACCOUNT_OWNER_METADATA_PASS",flush=True)
             if a.storage_trace:
                 if not re.search(r"(?m)^WMSTORAGE .*scope=el2 nr=56 rc=-2\s*$",result):raise RuntimeError("Missing genuine translated storage error")
                 if not re.search(r"(?m)^WMFSCRYPT .*request=400c6615 rc=-9\s*$",result):raise RuntimeError("Missing genuine translated fscrypt read-only ioctl error")

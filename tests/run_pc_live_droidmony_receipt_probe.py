@@ -22,7 +22,9 @@ def main():
     ap.add_argument('--upstream-pin-host-receipt',type=pathlib.Path,help='Apply the verified upstream bare PIN host correction only to a temporary snapshot')
     ap.add_argument('--snapshot-temp-dir',type=pathlib.Path,help='Dedicated overflow snapshot temp directory, not the persistent data disk')
     ap.add_argument('--storage-trace',action='store_true',help='Read-only storage path category and fscrypt ioctl result observation in a temporary snapshot')
+    ap.add_argument('--account-owner-trace',action='store_true',help='Experimental upstream directory ownership metadata in a temporary snapshot')
     cli=ap.parse_args()
+    if cli.account_owner_trace and not(cli.trace_bms and cli.storage_trace):raise RuntimeError('Account owner comparison requires trace-storage snapshot')
     if cli.storage_trace and not cli.trace_bms:raise RuntimeError('Storage trace requires temporary snapshot')
     if (cli.upstream_pin_host_receipt or cli.snapshot_temp_dir) and not cli.trace_bms:raise RuntimeError('Diagnostic overlay requires a temporary snapshot')
     if cli.provision_complete and not cli.trace_bms:raise RuntimeError('Complete instance validation requires a temporary snapshot')
@@ -50,7 +52,7 @@ def main():
     if len(images)>23: raise RuntimeError('Unexpected device count')
     qi=json.loads(subprocess.check_output([str(cfg.qemu/'bin'/'qemu-img.exe'),'info','--output=json',str(data_disk)],env={**os.environ,'PATH':str(cfg.qemu/'bin')+os.pathsep+os.environ.get('PATH','')},text=True))
     if qi.get('format')!='qcow2' or qi.get('virtual-size')!=16*1024**3 or qi.get('backing-filename'):raise RuntimeError('Unexpected data disk format')
-    if cli.trace_bms and not (cfg.lab/'runtime-probe'/('msh-storage-trace' if cli.storage_trace else 'msh-bms-trace')).is_file():raise RuntimeError('Build diagnostic runtime first')
+    if cli.trace_bms and not (cfg.lab/'runtime-probe'/('msh-account-owner' if cli.account_owner_trace else 'msh-storage-trace' if cli.storage_trace else 'msh-bms-trace')).is_file():raise RuntimeError('Build diagnostic runtime first')
     snapshot=',snapshot=on' if cli.trace_bms else ''
     args+=['-drive',f'if=none,id=winmonydata,format=qcow2,file={data_disk}{snapshot}','-device','virtio-blk-pci,drive=winmonydata,serial=WINMONYDATA']
     data_dev='/dev/vd'+chr(ord('b')+len(images))
@@ -83,7 +85,7 @@ def main():
     if cli.upstream_pin_host_receipt:
         lines=pin_host_plan(lines,prepare_verified_pin_overlay(cfg.lab,cli.upstream_pin_host_receipt,record['sha256'],script.parent))
     if cli.trace_bms:lines=trace_bms_plan(lines)
-    if cli.storage_trace:lines=[line.replace('/mnt/msh-bms-trace','/mnt/msh-storage-trace') for line in lines]
+    if cli.storage_trace:lines=[line.replace('/mnt/msh-bms-trace','/mnt/msh-account-owner' if cli.account_owner_trace else '/mnt/msh-storage-trace') for line in lines]
     if cli.provision_complete:
         import shutil
         src=BASE/'compat/provision_droidmony_software_instance.sh'
@@ -225,6 +227,11 @@ def main():
             available["account_boot_errors"] = r"""timeout 45 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 | grep -iE 'accountmgr/' | grep -iE 'tee|GetOsAccountType|Init.*Account|Activate|Create|Storage|4194355|4194349|fail|error' | tail -n 140 | cut -c1-320"""
             available["storage_boot_errors"] = r"""timeout 45 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 | grep -iE 'storage_daemon/|storage_manager/' | grep -iE 'fscrypt|key|user|crypt|prepare|activate|fail|error' | tail -n 140 | cut -c1-320"""
             available["huks_default_errors"] = r"""timeout 45 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 | grep -iE 'huks_service/' | grep -iE 'invalid|file|storage|12000004|error|fail' | tail -n 100 | cut -c1-280"""
+            available["virtual_userdata_metadata"] = """echo WINMONY_DATA_DEVICE_METADATA; awk '$2=="/tmp/hmroot/data" {print $1,$2,$3,$4}' /proc/mounts; ls -ldn /tmp/hmroot/dev/block /tmp/hmroot/dev/block/by-name /tmp/hmroot/dev/block/by-name/userdata 2>&1; echo WINMONY_ORIGINAL_USERDATA_LOOKUP; timeout 15 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/toybox toybox readlink -f /dev/block/by-name/userdata 2>&1; true"""
+            available["account_owner_view"] = """echo WINMONY_PHYSICAL_ACCOUNT_DIRS; ls -ldn /tmp/hmroot/data/service/el1/public/account /tmp/hmroot/data/service/el1/public/database/os_account_mgr_service /tmp/hmroot/data/service/el1/public/huks_service /tmp/hmroot/data/service/el1/public/storage_daemon 2>&1; echo WINMONY_ORIGINAL_ACCOUNT_DIRS; timeout 20 /mnt/msh-storage-trace /tmp/hmroot /system/bin/toybox toybox ls -ldn /data/service/el1/public/account /data/service/el1/public/database/os_account_mgr_service /data/service/el1/public/huks_service /data/service/el1/public/storage_daemon 2>&1; true"""
+            if cli.account_owner_trace:
+                available["account_owner_view"]=available["account_owner_view"].replace("/mnt/msh-storage-trace","/mnt/msh-account-owner")
+                available["owner_trace"] = """echo WINMONY_OWNER_REAL_METADATA; grep '^WMOWNER ' /tmp/run/rt.log | tail -n 120"""
             available["account_paths"] = """for d in /tmp/hmroot/data/service/el1/public/account /tmp/hmroot/data/service/el1/public/account/osAccount /tmp/hmroot/data/service/el1/public/database/os_account_mgr_service /tmp/hmroot/data/service/el1/public/for-all-app/account /tmp/hmroot/data/service/el2/100 /tmp/hmroot/data/app/el1/100 /tmp/hmroot/data/app/el2/100; do ls -ldn "$d"; done"""
             available["service_processes"] = """ps | grep -Ei 'init|foundation|storage|huks|accountmgr|useriam|appspawn|samgr|render_service'; free -m; cat /proc/swaps; echo WINMONY_EXACT_RUNTIME_LOG; ls -l /tmp/init.log /tmp/run/rt.log /tmp/run/kmsg"""
             available["account_dump"] = r"""(t=$(mktemp /tmp/winmony-account.XXXXXX) || exit 1; timeout 30 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/acm acm dump -a > "$t" 2>&1; rc=$?; head -n 90 "$t"; rm -f "$t"; exit "$rc")"""
