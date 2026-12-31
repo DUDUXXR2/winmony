@@ -43,6 +43,45 @@ static i64 profile_owner(u64 *x, i64 rc) {
 }
 #endif
 
+#ifdef WINMONY_STORAGE_TRACE
+// Read-only, metadata-only observation. Never record names, buffers, key IDs or token material.
+static bool storage_under(const char *p,const char *prefix) {
+    if(!p)return false; int n=strlen(prefix); return pre(p,prefix)&&(!p[n]||p[n]=='/');
+}
+static const char *storage_scope(const char *p) {
+    if(storage_under(p,"/data/service/el2")||storage_under(p,"/data/storage/el2"))return "el2";
+    if(storage_under(p,"/data/service/el3")||storage_under(p,"/data/storage/el3"))return "el3";
+    if(storage_under(p,"/data/service/el4")||storage_under(p,"/data/storage/el4"))return "el4";
+    if(storage_under(p,"/data/service/el1/public/huks_service")||storage_under(p,"/data/data/huks_service"))return "huks-store";
+    if(storage_under(p,"/data/chipset/el1/public/userauth"))return "userauth-store";
+    if(storage_under(p,"/data/service/el1/public/account"))return "account-store";
+    if(storage_under(p,"/data/service/el1/public/storage_daemon")||storage_under(p,"/data/service/el1/public/storage_manager"))return "storage-service";
+    return nullptr;
+}
+static const char *storage_fd_scope(i64 fd,const char *relative=nullptr) {
+    if(relative&&*relative=='/')return storage_scope(relative);
+    if(fd<0)return nullptr;
+    char link[48]="/proc/self/fd/",path[512]; *num(link+14,(u64)fd)=0;
+    i64 n=sc(N_readlinkat,-100,(u64)link,(u64)path,500);
+    if(n<=0||n>500)return nullptr;path[n]=0;
+    n=back(path,n);if(n<=0||n>500)return nullptr;path[n]=0;
+    if(relative&&*relative){int l=strlen(relative);if(n+l+2>=512)return nullptr;if(path[n-1]!='/')path[n++]='/';memcpy(path+n,relative,l+1);}
+    return storage_scope(path);
+}
+static const char *storage_call_scope(u64 *x) {
+    switch(x[8]) {
+    case 34:case 35:case 48:case 53:case 54:case 56:case 79:case 88:case 291:case 439: return storage_fd_scope((i64)x[0],(const char*)x[1]);
+    case 52:case 55:case 80:return storage_fd_scope((i64)x[0]);
+    case 43:case 45:case 49:return storage_scope((const char*)x[0]);
+    default:return nullptr;
+    }
+}
+static bool fscrypt_ioctl(u64 *x) {
+    if(x[8]!=29)return false;
+    u32 cmd=(u32)x[1]; return ((cmd>>8)&255)==0x66&&(cmd&255)>=19&&(cmd&255)<=27;
+}
+#endif
+
 extern "C" i64 rt_sys(u64 *x) {
     const u64 nr = x[8];
     // Record signal requests before dispatch, including self-directed termination.
@@ -68,6 +107,10 @@ extern "C" i64 rt_sys(u64 *x) {
         break;
     }
     const u64 arg = nr == 79 ? 0 : nr == 52 ? x[1] : x[2];
+#ifdef WINMONY_STORAGE_TRACE
+    const char *storage=storage_call_scope(x);
+    bool crypt=fscrypt_ioctl(x);u32 request=(u32)x[1];
+#endif
     i64 result = upstream_rt_sys(x);
 #ifdef WINMONY_PROFILE_OWNER
     result = profile_owner(x, result);
@@ -77,5 +120,9 @@ extern "C" i64 rt_sys(u64 *x) {
         say("WMFS pid=%d tid=%d uid=%d gid=%d scope=%s nr=%d arg2=%x rc=%d\n",
             (u64)mypid(), sc(N_gettid), (u64)ids.e, (u64)ids.ge, scope, nr, arg, result);
     }
+#ifdef WINMONY_STORAGE_TRACE
+    if(storage) say("WMSTORAGE pid=%d uid=%d scope=%s nr=%d rc=%d\n",(u64)mypid(),(u64)ids.e,storage,nr,result);
+    if(crypt) say("WMFSCRYPT pid=%d uid=%d request=%x rc=%d\n",(u64)mypid(),(u64)ids.e,(u64)request,result);
+#endif
     return result;
 }

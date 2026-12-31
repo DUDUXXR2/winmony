@@ -8,18 +8,20 @@ from serial_receipt import tagged_command,completed_receipt
 from run_pc_isolated_fscrypt_probe import verified,ISO
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");ap.add_argument("--storage-trace",action="store_true");ap.add_argument("--runtime-candidate",type=Path);a=ap.parse_args()
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True);llvm=a.llvm.resolve(strict=True);repo=Path(__file__).resolve().parents[1]
     if any(x.drive.upper()!="D:" for x in (lab,qemu,llvm)):raise RuntimeError("D: only")
     runtime=lab/"runtime-probe"
+    chosen_runtime=(a.runtime_candidate or runtime/("msh-storage-trace" if a.storage_trace else "msh-bms-trace" if a.bms_trace else "msh-spm-bootstrap")).resolve(strict=True)
+    if not chosen_runtime.is_relative_to(lab):raise RuntimeError("Runtime candidate must be under lab")
     bridge=(a.display_bridge or runtime/"guest-display-bridge").resolve(strict=True)
     if not bridge.is_relative_to(lab):raise RuntimeError("Candidate must be under the lab")
     tag=uuid.uuid4().hex[:12];build=lab/"build"/("runtime-smoke-"+tag);build.mkdir(parents=True)
     env=os.environ.copy();env["TEMP"]=env["TMP"]=r"D:\ToolCache\Temp";env["PATH"]=str(qemu/"bin")+os.pathsep+str(llvm/"bin")+os.pathsep+env.get("PATH","")
-    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests"/("bms-trace-smoke.S" if a.bms_trace else "loader-smoke.S")),"-o",str(build/"hello.o")],env=env,check=True)
+    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests"/("storage-trace-smoke.S" if a.storage_trace else "bms-trace-smoke.S" if a.bms_trace else "loader-smoke.S")),"-o",str(build/"hello.o")],env=env,check=True)
     subprocess.run([str(llvm/"bin/ld.lld.exe"),"-static","-o",str(build/"hello"),str(build/"hello.o")],env=env,check=True)
     import shutil
-    for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",runtime/("msh-bms-trace" if a.bms_trace else "msh-spm-bootstrap")),("guest-display-bridge",bridge)):
+    for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",chosen_runtime),("guest-display-bridge",bridge)):
         shutil.copy2(src,build/("input-"+name))
     if a.software_provision:shutil.copy2(repo/"compat/provision_droidmony_software_instance.sh",build/"input-provision.sh")
     iso=verified(lab/"images"/ISO);kernel=verified(lab/"images/alpine-direct-boot/vmlinuz-virt");initrd=verified(lab/"images/alpine-direct-boot/initramfs-virt")
@@ -62,6 +64,11 @@ def main():
             result=receipt("/mnt/input-msh-spm-bootstrap /tmp/smoke /hello hello",90)
             if not re.search(r"(?m)^WINMONY_LOADER_OK\s*$",result):raise RuntimeError("Missing genuine ELF loader output")
             print("WINMONY_REBUILT_RUNTIME_EXECUTION_PASS",flush=True)
+            if a.storage_trace:
+                if not re.search(r"(?m)^WMSTORAGE .*scope=el2 nr=56 rc=-2\s*$",result):raise RuntimeError("Missing genuine translated storage error")
+                if not re.search(r"(?m)^WMFSCRYPT .*request=400c6615 rc=-9\s*$",result):raise RuntimeError("Missing genuine translated fscrypt read-only ioctl error")
+                print("WINMONY_SYNTHETIC_STORAGE_OPENAT_TRACE_PASS",flush=True)
+                print("WINMONY_SYNTHETIC_FSCRYPT_IOCTL_TRACE_PASS",flush=True)
             if a.bms_trace:
                 # No persistent runtime log directory is created for this synthetic launch;
                 # the diagnostic runtime writes its actual result to stderr through the unique receipt.
