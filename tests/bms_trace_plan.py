@@ -55,7 +55,7 @@ SCENE_MONITOR = r"""(
     umask 077
     for i in $(seq 1 120); do
         if pidof hilogd >/dev/null; then
-            timeout 7200 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'SceneBoard|sceneboard|SettingsData|settingsdata|CheckCriticalAppAreInstalled' 2>&1 |
+            timeout 7200 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'SceneBoard|sceneboard|SettingsData|settingsdata|CheckCriticalAppAreInstalled|LoadPreInstallProFile|install system bundle|install shared bundles failed|check hsp install condition|CheckHspInstallCondition|Copy hap to install path failed|save install InnerBundleInfo failed|save pre install info failed' 2>&1 |
                 grep -iE 'foundation/BMS|foundation/Bundle' |
                 grep -viE 'password|passcode|token|secret|credential|key value|key material' |
                 head -c 2097152 > /tmp/scene-install.log
