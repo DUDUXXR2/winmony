@@ -1,0 +1,73 @@
+"""Execute rebuilt runtime and ordinary display protocol demo in isolated ARM64 Linux.
+
+This is not an original HarmonyOS desktop or GPU acceleration test.
+"""
+from pathlib import Path
+import argparse,codecs,os,queue,re,subprocess,sys,threading,time,uuid
+from serial_receipt import tagged_command,completed_receipt
+from run_pc_isolated_fscrypt_probe import verified,ISO
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);a=ap.parse_args()
+    lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True);llvm=a.llvm.resolve(strict=True);repo=Path(__file__).resolve().parents[1]
+    if any(x.drive.upper()!="D:" for x in (lab,qemu,llvm)):raise RuntimeError("D: only")
+    runtime=lab/"runtime-probe"; tag=uuid.uuid4().hex[:12];build=lab/"build"/("runtime-smoke-"+tag);build.mkdir(parents=True)
+    env=os.environ.copy();env["TEMP"]=env["TMP"]=r"D:\ToolCache\Temp";env["PATH"]=str(qemu/"bin")+os.pathsep+str(llvm/"bin")+os.pathsep+env.get("PATH","")
+    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests/loader-smoke.S"),"-o",str(build/"hello.o")],env=env,check=True)
+    subprocess.run([str(llvm/"bin/ld.lld.exe"),"-static","-o",str(build/"hello"),str(build/"hello.o")],env=env,check=True)
+    import shutil
+    for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",runtime/"msh-spm-bootstrap"),("guest-display-bridge",runtime/"guest-display-bridge")):
+        shutil.copy2(src,build/("input-"+name))
+    iso=verified(lab/"images"/ISO);kernel=verified(lab/"images/alpine-direct-boot/vmlinuz-virt");initrd=verified(lab/"images/alpine-direct-boot/initramfs-virt")
+    args=[str(qemu/"bin/qemu-system-aarch64.exe"),"-L",str(qemu/"share/qemu"),"-machine","virt","-accel","tcg,thread=multi,tb-size=128","-cpu","cortex-a76","-smp","2","-m","1024","-kernel",str(kernel),"-initrd",str(initrd),"-append","modules=loop,squashfs,sd-mod,usb-storage quiet console=tty0 console=ttyAMA0","-drive",f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={iso}","-device","virtio-scsi-pci","-device","scsi-cd,drive=cd","-drive",f"if=none,id=probe,format=raw,readonly=on,file=fat:{build.as_posix()}","-device","virtio-blk-pci,drive=probe","-device","virtio-gpu-pci","-display","none","-serial","stdio","-monitor","none","-nic","none","-no-reboot"]
+    proc=subprocess.Popen(args,cwd=lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    q=queue.Queue()
+    def reader():
+        while True:
+            b=os.read(proc.stdout.fileno(),4096)
+            if not b:break
+            q.put(b)
+    threading.Thread(target=reader,daemon=True).start()
+    decoder=codecs.getincrementaldecoder("utf-8")("replace");ansi=re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])");sys.stdout.reconfigure(errors="backslashreplace");trusted=False
+    log=build/"serial.log"
+    with log.open("xb") as f:
+        def wait(test,seconds):
+            buf="";end=time.monotonic()+seconds
+            while time.monotonic()<end:
+                try:b=q.get(timeout=.5)
+                except queue.Empty:
+                    if proc.poll() is not None:break
+                    continue
+                f.write(b);f.flush();buf=ansi.sub("",buf+decoder.decode(b)).replace("\r","")[-100000:]
+                value=test(buf)
+                if value is not None:return value,buf
+            raise RuntimeError("Guest console timeout: "+buf[-1500:])
+        def send(c):
+            for b in (c+"\n").encode():proc.stdin.write(bytes([b]));proc.stdin.flush();time.sleep(.009)
+        def receipt(c,seconds):
+            nonlocal trusted
+            token=uuid.uuid4().hex[:12];send(tagged_command(c,token))
+            try:rc,out=wait(lambda s:completed_receipt(s,token),seconds)
+            except Exception:trusted=False;raise
+            print(out[-6000:],flush=True);print("RECEIPT",token,rc,flush=True)
+            if rc:raise RuntimeError("Guest test action failed")
+            return out
+        try:
+            wait(lambda s:True if "localhost login:" in s else None,180);send("root");wait(lambda s:True if "localhost:~#" in s else None,60);trusted=True
+            receipt("mkdir -p /mnt /tmp/smoke && mount -o ro /dev/vda1 /mnt && cp /mnt/input-hello /tmp/smoke/hello && chmod 0755 /tmp/smoke/hello",60)
+            result=receipt("/mnt/input-msh-spm-bootstrap /tmp/smoke /hello hello",90)
+            if not re.search(r"(?m)^WINMONY_LOADER_OK\s*$",result):raise RuntimeError("Missing genuine ELF loader output")
+            print("WINMONY_REBUILT_RUNTIME_EXECUTION_PASS",flush=True)
+            display=receipt("modprobe virtio_gpu && test -c /dev/fb0 && timeout 30 /mnt/input-guest-display-bridge --self-test",90)
+            if not re.search(r"(?m)^WINMONY_DISPLAY_PROTOCOL_SELFTEST_OK [0-9]+x[0-9]+\s*$",display):raise RuntimeError("Missing display protocol test marker")
+            print("WINMONY_SYNTHETIC_GUEST_DISPLAY_PROTOCOL_PASS_NOT_DESKTOP",flush=True)
+            send("poweroff");proc.wait(timeout=45);trusted=False
+        finally:
+            if proc.poll() is None:
+                if trusted:
+                    try:send("poweroff");proc.wait(timeout=30)
+                    except (OSError,subprocess.TimeoutExpired):pass
+                if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
+    print("WINMONY_REBUILT_RUNTIME_PROBE_EXIT_0",log,flush=True)
+    return 0
+if __name__=="__main__":raise SystemExit(main())

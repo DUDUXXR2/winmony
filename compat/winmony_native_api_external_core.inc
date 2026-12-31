@@ -78,7 +78,7 @@ PUB VKAPI_ATTR VkResult VKAPI_CALL vkQueueSignalReleaseImageOHOS(VkQueue q,uint3
 PUB VKAPI_ATTR VkResult VKAPI_CALL vkSetNativeFenceFdOpenHarmony(VkDevice d,int32_t fd,VkSemaphore semaphore,VkFence fence){
  // No image is supplied by this legacy interface. A real fd wait and queue
  // signal are required; forward only when backend supplies the native API.
- PFN_vkSetNativeFenceFdOpenHarmony f=(PFN_vkSetNativeFenceFdOpenHarmony)resolve(K_DEVICE,(uintptr_t)d,"vkSetNativeFenceFdOpenHarmony");
+ __typeof__(&vkSetNativeFenceFdOpenHarmony) f=(__typeof__(&vkSetNativeFenceFdOpenHarmony))resolve(K_DEVICE,(uintptr_t)d,"vkSetNativeFenceFdOpenHarmony");
  if(f)return f(d,fd,semaphore,fence);
  if(fd>=0){struct pollfd p={fd,POLLIN,0};int v;do v=poll(&p,1,5000);while(v<0&&errno==EINTR);close(fd);if(v!=1||!(p.revents&POLLIN))return v==0?VK_TIMEOUT:VK_ERROR_INVALID_EXTERNAL_HANDLE;}
  pthread_mutex_lock(&native_lock);struct NativeDev*e=dev_entry(d);if(!e){pthread_mutex_unlock(&native_lock);return VK_ERROR_FEATURE_NOT_PRESENT;}

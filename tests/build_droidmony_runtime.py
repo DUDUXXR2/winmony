@@ -24,7 +24,7 @@ def elf_check(path,symbols):
     if header[:6]!=b"\x7fELF\x02\x01":raise RuntimeError("Expected little-endian ELF64")
     kind,machine=struct.unpack_from("<HH",header,16)
     if kind!=2 or machine!=183:raise RuntimeError("Expected AArch64 executable")
-    rt=[m.group(1) for m in re.finditer(r"(?m)^\s*\d+:\s+([0-9a-fA-F]+)\s+\d+\s+\S+\s+\S+\s+\S+\s+\S+\s+rt_entry\s*$",symbols)]
+    rt=[m.group(1) for m in re.finditer(r"(?m)^rt_entry\s+\S\s+([0-9a-fA-F]+)(?:\s+\S+)?\s*$",symbols)]
     if len(rt)!=1:raise RuntimeError("Expected one rt_entry symbol")
     return int(rt[0],16)
 
@@ -34,8 +34,8 @@ def main():
     p.add_argument("--lab",type=pathlib.Path,required=True)
     a=p.parse_args(); llvm=a.llvm.resolve(strict=True); lab=a.lab.resolve(strict=True)
     if llvm.drive.upper()!="D:" or lab.drive.upper()!="D:":raise RuntimeError("D: paths required")
-    bin=llvm/"bin"; clang=bin/"clang.exe"; cxx=bin/"clang++.exe"; lld=bin/"ld.lld.exe"; readelf=bin/"llvm-readelf.exe"
-    for tool in (clang,cxx,lld,readelf):
+    bin=llvm/"bin"; clang=bin/"clang.exe"; cxx=bin/"clang++.exe"; lld=bin/"ld.lld.exe"; readobj=bin/"llvm-readobj.exe"; nm=bin/"llvm-nm.exe"
+    for tool in (clang,cxx,lld,readobj,nm):
         if not tool.is_file():raise RuntimeError("Missing tool: "+str(tool))
     dest=lab/"runtime-probe"; dest.mkdir(parents=True,exist_ok=True)
     from uuid import uuid4
@@ -51,8 +51,8 @@ def main():
     run(clang,"-target","aarch64-linux-gnu","-c",SOURCE/"entry.S","-o",build/"entry.o")
     binary=build/"msh-spm-bootstrap"
     run(lld,"-static","--image-base=0x2000000000","-z","separate-code","-o",binary,build/"entry.o",*[build/(u+".o") for u in UNITS])
-    headers=output(readelf,"-h","-l",binary); symbols=output(readelf,"-sW",binary)
-    if re.search(r"(?m)^\s*INTERP\s",headers):raise RuntimeError("Unexpected dynamic interpreter")
+    headers=output(readobj,"--file-headers","--program-headers",binary); symbols=output(nm,"--defined-only","--format=posix",binary)
+    if "PT_INTERP" in headers:raise RuntimeError("Unexpected dynamic interpreter")
     entry=elf_check(binary,symbols)
     if entry<0x2000000000:raise RuntimeError("Unexpected runtime symbol address")
     receipt={"compiler":version.splitlines()[0],"binary_sha256":sha(binary),"rt_entry":hex(entry),
