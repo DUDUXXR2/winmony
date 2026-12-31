@@ -57,13 +57,50 @@ static int present(struct Sink*s,struct Message*m,int*fds,int nf){if(m->n!=1)ret
  for(;x<dw;x++){uint32_t pixel;memcpy(&pixel,row+4*x,4);out[x]=__builtin_bswap32(pixel)>>8;}continue;}}
  for(int x=0;x<dw;x++){const uint8_t*q=row+4*(sx+(uint64_t)x*sw/dw);out[x]=((uint32_t)(q[0]*light/255)<<s->v.red.offset)|((uint32_t)(q[1]*light/255)<<s->v.green.offset)|((uint32_t)(q[2]*light/255)<<s->v.blue.offset);}}
  __sync_synchronize();munmap(src,b->size);return 0;}
-static int server(uint64_t magic,const char*device){for(int i=0;i<MAX_BUF;i++)bufs[i].fd=-1;struct Sink fb;if(sink_open(&fb,device)){perror("framebuffer");return 2;}int listener=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);struct sockaddr_un a;socklen_t n=addr(&a,magic);if(listener<0||bind(listener,(struct sockaddr*)&a,n)||listen(listener,MAX_CLIENT)){perror("display socket");return 2;}struct pollfd p[MAX_CLIENT+1];p[0]=(struct pollfd){listener,POLLIN,0};for(int i=1;i<=MAX_CLIENT;i++)p[i]=(struct pollfd){-1,POLLIN,0};int comp=-1,off=0;uint64_t tick=now_ns();fprintf(stdout,"WINMONY_DISPLAY_BRIDGE_LISTEN %ux%u\n",fb.v.xres,fb.v.yres);fflush(stdout);
- for(;;){if(poll(p,MAX_CLIENT+1,16)<0&&errno!=EINTR)break;if(p[0].revents&POLLIN){int s=accept4(listener,NULL,NULL,SOCK_CLOEXEC);if(s>=0){int i;for(i=1;i<=MAX_CLIENT&&p[i].fd>=0;i++);if(i<=MAX_CLIENT)p[i]=(struct pollfd){s,POLLIN,0};else close(s);}}
+// VSYNC is a time sample. A slow consumer must not stall allocation or DONE.
+static int send_tick(int fd, uint64_t timestamp) {
+    struct Message tick = { .type = D_VSYNC, .seq = timestamp };
+    ssize_t n = send(fd, &tick, D_HEAD, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n == D_HEAD) return 0;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 1;
+    return -1;
+}
+
+static int test_tick_pressure(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return 1;
+    int result = 1;
+    for (unsigned i = 0; i < 65536; ++i) {
+        int sent = send_tick(pair[0], i);
+        if (sent < 0) break;
+        if (!sent) continue;
+        struct Message m;
+        while (recv(pair[1], &m, D_HEAD, MSG_DONTWAIT) == D_HEAD) {}
+        if (!send_tick(pair[0], 777) &&
+            recv(pair[1], &m, D_HEAD, MSG_DONTWAIT) == D_HEAD &&
+            m.type == D_VSYNC && m.seq == 777) result = 0;
+        break;
+    }
+    close(pair[0]);
+    close(pair[1]);
+    if (!result) puts("WINMONY_VSYNC_BACKPRESSURE_PASS");
+    return result;
+}
+
+static int server(uint64_t magic,const char*device){for(int i=0;i<MAX_BUF;i++)bufs[i].fd=-1;struct Sink fb;if(sink_open(&fb,device)){perror("framebuffer");return 2;}int listener=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);struct sockaddr_un a;socklen_t n=addr(&a,magic);if(listener<0||bind(listener,(struct sockaddr*)&a,n)||listen(listener,MAX_CLIENT)){perror("display socket");return 2;}struct pollfd p[MAX_CLIENT+1];p[0]=(struct pollfd){listener,POLLIN,0};for(int i=1;i<=MAX_CLIENT;i++)p[i]=(struct pollfd){-1,POLLIN,0};int comp=-1,off=0;const uint64_t period=16666667ull;uint64_t tick=now_ns()+period;fprintf(stdout,"WINMONY_DISPLAY_BRIDGE_LISTEN %ux%u\n",fb.v.xres,fb.v.yres);fflush(stdout);
+ for(;;){
+ uint64_t before=now_ns();
+ int wait_ms=comp<0||off ? -1 : before>=tick ? 0 : (int)((tick-before+999999)/1000000);
+ if(poll(p,MAX_CLIENT+1,wait_ms)<0){if(errno==EINTR)continue;break;}
+ if(p[0].revents&POLLIN){int s=accept4(listener,NULL,NULL,SOCK_CLOEXEC);if(s>=0){int i;for(i=1;i<=MAX_CLIENT&&p[i].fd>=0;i++){}if(i<=MAX_CLIENT)p[i]=(struct pollfd){s,POLLIN,0};else close(s);}}
  for(int i=1;i<=MAX_CLIENT;i++){int s=p[i].fd;if(s<0||!(p[i].revents&(POLLIN|POLLHUP|POLLERR)))continue;struct Message m;int fds[13],nf=0;int n=recv_msg(s,&m,fds,&nf);int rc=0;if(n<0)rc=-1;else switch(m.type){case D_ALLOC:case D_PLAIN:{int fd=alloc_buf(&m,m.type==D_ALLOC);if(log_alloc++<12){fprintf(stdout,"WINMONY_DISPLAY_ALLOC type=%u %dx%d fmt=%u stride=%u size=%llu result=%s\n",m.type,m.w,m.h,m.fmt,m.stride,(unsigned long long)m.size,fd>=0?"ok":"rejected");fflush(stdout);}rc=send_msg(s,&m,D_HEAD,fd);if(m.type==D_PLAIN&&fd>=0)close(fd);break;}case D_FREE:{struct Buffer*b=find(m.seq);if(b)drop(b);break;}case D_DISPLAY:m.type=D_HELLO;m.w=fb.v.xres;m.h=fb.v.yres;m.hz=60;m.dpi=160;rc=send_msg(s,&m,D_HEAD,-1);if(!rc){comp=s;fprintf(stdout,"WINMONY_DMSG_HELLO\n");fflush(stdout);}break;case D_SHOW:{if(log_submit++<12){fprintf(stdout,"WINMONY_DISPLAY_SUBMIT layers=%u len=%d fences=%d off=%d\n",m.n,n,nf,off);fflush(stdout);}uint64_t begin=now_ns();int failure=n<D_HEAD+(int)sizeof(struct Layer)?-8:off?-9:present(&fb,&m,fds,nf);uint64_t elapsed=now_ns()-begin;if(failure){fprintf(stderr,"WINMONY_DISPLAY_FRAME_UNSUPPORTED reason=%d fmt=%u flags=%u\n",failure,m.l[0].fmt,m.l[0].flags);rc=-1;}else{m.type=D_DONE;rc=send_msg(s,&m,D_HEAD,-1);if(!metric_start)metric_start=begin;metric_frames++;metric_ns+=elapsed;uint64_t mt=now_ns()-metric_start;if(mt>=1000000000ull){fprintf(stdout,"WINMONY_DISPLAY_METRICS frames=%u fps_x100=%llu blit_us_avg=%llu\n",metric_frames,(unsigned long long)((uint64_t)metric_frames*100000000000ull/mt),(unsigned long long)(metric_ns/metric_frames/1000));fflush(stdout);metric_start=now_ns();metric_frames=0;metric_ns=0;}if(log_present++<8){fprintf(stdout,"WINMONY_DISPLAY_FRAME_PRESENTED\n");fflush(stdout);}}break;}case D_POWER:off=(m.n!=0);fprintf(stdout,"WINMONY_DISPLAY_POWER off=%d\n",off);fflush(stdout);break;case D_LIGHT:light=m.n>255?255:m.n;fprintf(stdout,"WINMONY_DISPLAY_LIGHT %u\n",light);fflush(stdout);break;default:fprintf(stderr,"WINMONY_DISPLAY_UNHANDLED type=%u\n",m.type);rc=-1;break;}
  for(int j=0;j<nf;j++)close(fds[j]);if(rc){if(comp==s)comp=-1;close(s);p[i].fd=-1;}}
- uint64_t t=now_ns();if(comp>=0&&!off&&t-tick>=16666667ull){struct Message m={0};m.type=D_VSYNC;m.seq=t;if(send_msg(comp,&m,D_HEAD,-1))comp=-1;tick=t;}}
+ uint64_t t=now_ns();if(comp>=0&&!off&&t>=tick){
+     if(send_tick(comp,t)<0)comp=-1;
+     tick+=((t-tick)/period+1)*period;
+ }}
  return 0;}
 static int connect_test(uint64_t magic){int s=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);struct sockaddr_un a;socklen_t n=addr(&a,magic);for(int i=0;i<100;i++){if(!connect(s,(struct sockaddr*)&a,n))return s;usleep(10000);}close(s);return -1;}
 static int self_test(void){uint64_t magic=0x7fe0cafe00000000ull;struct sockaddr_un check;const char expected[]="m7fe0cafe/dev/unix/socket/mshdisp";socklen_t checklen=addr(&check,magic);if(checklen!=offsetof(struct sockaddr_un,sun_path)+sizeof expected||check.sun_path[0]!=0||memcmp(check.sun_path+1,expected,sizeof expected-1)){fprintf(stderr,"WINMONY_ADDRESS_ABI_FAIL\n");return 2;}puts("WINMONY_ADDRESS_ABI_OK");fflush(stdout);pid_t child=fork();if(child<0)return 2;if(!child)_exit(server(magic,"/dev/fb0"));int fd=connect_test(magic),rc=2;int fs[13],nf=0;struct Message m={0};if(fd<0)goto done;m.type=D_DISPLAY;if(send_msg(fd,&m,D_HEAD,-1)||recv_msg(fd,&m,fs,&nf)<0||m.type!=D_HELLO)goto done;int w=m.w,h=m.h;m=(struct Message){0};m.type=D_ALLOC;m.w=w;m.h=h;m.fmt=12;m.stride=(uint32_t)w*4;m.size=(uint64_t)m.stride*h;if(send_msg(fd,&m,D_HEAD,-1))goto done;do{if(recv_msg(fd,&m,fs,&nf)<0)goto done;}while(m.type==D_VSYNC);if(nf!=1||m.type!=D_ALLOC)goto done;uint8_t*b=mmap(NULL,m.size,PROT_READ|PROT_WRITE,MAP_SHARED,fs[0],0);if(b==MAP_FAILED)goto done;for(uint64_t i=0;i<m.size;i+=4){b[i]=0x33;b[i+1]=0x66;b[i+2]=0x99;b[i+3]=0xff;}munmap(b,m.size);close(fs[0]);struct Message frame={0};frame.type=D_SHOW;frame.n=1;frame.seq=42;frame.l[0].ino=m.seq;frame.l[0].dst[2]=frame.l[0].crop[2]=w;frame.l[0].dst[3]=frame.l[0].crop[3]=h;frame.l[0].alpha=1;frame.l[0].fmt=12;frame.l[0].flags=2;frame.l[0].fence=-1;if(send_msg(fd,&frame,D_HEAD+sizeof(struct Layer),-1))goto done;for(int i=0;i<100;i++){if(recv_msg(fd,&m,fs,&nf)<0)break;for(int j=0;j<nf;j++)close(fs[j]);if(m.type==D_DONE&&m.seq==42){printf("WINMONY_DISPLAY_PROTOCOL_SELFTEST_OK %dx%d\n",w,h);rc=0;break;}}
  done:if(fd>=0)close(fd);kill(child,SIGTERM);waitpid(child,NULL,0);return rc;}
-int main(int argc,char**argv){if(argc==2&&!strcmp(argv[1],"--self-test"))return self_test();if(argc!=3){fprintf(stderr,"usage: guest-display-bridge <guest-arena-file> <guest-fb-device>\n");return 2;}int f=open(argv[1],O_RDONLY|O_CLOEXEC);uint64_t magic=0;if(f<0||pread(f,&magic,8,0)!=8||!magic)return 2;close(f);return server(magic,argv[2]);}
+int main(int argc,char**argv){if(argc==2&&!strcmp(argv[1],"--self-test"))return test_tick_pressure() || self_test();if(argc!=3){fprintf(stderr,"usage: guest-display-bridge <guest-arena-file> <guest-fb-device>\n");return 2;}int f=open(argv[1],O_RDONLY|O_CLOEXEC);uint64_t magic=0;if(f<0||pread(f,&magic,8,0)!=8||!magic)return 2;close(f);return server(magic,argv[2]);}
