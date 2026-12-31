@@ -15,11 +15,23 @@
 #define LOAD_D(name) PFN_##name name=(PFN_##name)vkGetDeviceProcAddr(dev,#name); if(!name){fprintf(stderr,"WINMONY_VK_MISSING %s\n",#name);return 3;}
 #define CHECK(call) do{VkResult r=(call);if(r!=VK_SUCCESS){fprintf(stderr,"WINMONY_VK_FAILURE %s=%d\n",#call,r);return 4;}}while(0)
 int main(int argc,char **argv){setvbuf(stdout,NULL,_IONBF,0); int reference=argc==2 && !strcmp(argv[1],"--reference-loader");int v12=argc==2&&!strcmp(argv[1],"--v12");int loader=reference||v12||(argc==2 && !strcmp(argv[1],"--loader")); printf("WINMONY_VK_PATH %s\n",reference?"public-reference-loader":(loader?"original-loader":"direct-icd"));fflush(stdout);
- void *h=dlopen(reference?"/system/lib64/libwinmony_reference_vulkan.so":(loader?"libvulkan.so":"/vendor/lib64/passthrough/libvk_swiftshader.so"),RTLD_NOW|RTLD_LOCAL);if(!h){fprintf(stderr,"WINMONY_VK_DLOPEN_FAIL %s\n",dlerror());return 2;}
+#ifdef WINMONY_MESA_LAVAPIPE
+ v12=1;loader=1;
+ void *h=dlopen("/system/lib64/libwinmony_mesa_vulkan.so",RTLD_NOW|RTLD_LOCAL);
+#else
+ void *h=dlopen(reference?"/system/lib64/libwinmony_reference_vulkan.so":(loader?"libvulkan.so":"/vendor/lib64/passthrough/libvk_swiftshader.so"),RTLD_NOW|RTLD_LOCAL);
+#endif
+if(!h){fprintf(stderr,"WINMONY_VK_DLOPEN_FAIL %s\n",dlerror());return 2;}
  PFN_vkGetInstanceProcAddr get=(PFN_vkGetInstanceProcAddr)dlsym(h,loader?"vkGetInstanceProcAddr":"vk_icdGetInstanceProcAddr");if(!get)return 3;VkInstance instance=VK_NULL_HANDLE;
  PFN_vkEnumerateInstanceVersion ver=(PFN_vkEnumerateInstanceVersion)get(instance,"vkEnumerateInstanceVersion");uint32_t actual=VK_API_VERSION_1_0;if(ver)CHECK(ver(&actual));printf("WINMONY_VK_ADVERTISED_API %u\n",actual);LOAD_I(vkCreateInstance); VkApplicationInfo ai={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="Winmony probe",.apiVersion=v12?VK_API_VERSION_1_2:VK_API_VERSION_1_0};const char *ext="VK_KHR_get_physical_device_properties2";VkInstanceCreateInfo ii={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&ai,.enabledExtensionCount=v12?1:0,.ppEnabledExtensionNames=v12?&ext:NULL};CHECK(vkCreateInstance(&ii,0,&instance));
  LOAD_I(vkEnumeratePhysicalDevices);LOAD_I(vkGetPhysicalDeviceProperties);LOAD_I(vkGetPhysicalDeviceQueueFamilyProperties);LOAD_I(vkGetPhysicalDeviceMemoryProperties);LOAD_I(vkCreateDevice);LOAD_I(vkGetDeviceProcAddr);
- uint32_t n=1;VkPhysicalDevice phy;CHECK(vkEnumeratePhysicalDevices(instance,&n,&phy));if(!n)return 5;VkPhysicalDeviceProperties props;vkGetPhysicalDeviceProperties(phy,&props);printf("WINMONY_VK_DEVICE %s type=%u api=%u\n",props.deviceName,props.deviceType,props.apiVersion);fflush(stdout);if(!strstr(props.deviceName,"SwiftShader")||props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU){fprintf(stderr,"WINMONY_VK_UNEXPECTED_BACKEND\n");return 7;}
+ uint32_t n=1;VkPhysicalDevice phy;CHECK(vkEnumeratePhysicalDevices(instance,&n,&phy));if(!n)return 5;VkPhysicalDeviceProperties props;vkGetPhysicalDeviceProperties(phy,&props);printf("WINMONY_VK_DEVICE %s type=%u api=%u\n",props.deviceName,props.deviceType,props.apiVersion);fflush(stdout);if(!strstr(props.deviceName,
+#ifdef WINMONY_MESA_LAVAPIPE
+ "llvmpipe"
+#else
+ "SwiftShader"
+#endif
+ )||props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_CPU){fprintf(stderr,"WINMONY_VK_UNEXPECTED_BACKEND\n");return 7;}
  VkQueueFamilyProperties qp[32];n=32;vkGetPhysicalDeviceQueueFamilyProperties(phy,&n,qp);uint32_t q=0;while(q<n&&!(qp[q].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_TRANSFER_BIT)))q++;if(q==n)return 5;float priority=1;VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=q,.queueCount=1,.pQueuePriorities=&priority};VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi};const char *dev_ext[]={"VK_OHOS_native_buffer","VK_OHOS_external_memory"};di.enabledExtensionCount=2;di.ppEnabledExtensionNames=dev_ext;VkDevice dev;CHECK(vkCreateDevice(phy,&di,0,&dev));
 
 

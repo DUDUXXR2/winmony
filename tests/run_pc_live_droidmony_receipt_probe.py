@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse, json, os, pathlib, queue, re, subprocess, threading, time, sys, socket
 from serial_receipt import tagged_command, completed_receipt
 from storage_only_plan import storage_only_plan,native_display_plan
+from mesa_software_plan import prepare_mesa_software,mesa_stage_plan
 from bms_trace_plan import trace_bms_plan, READ_ONLY_ACTIONS
 from software_provision_plan import complete_provision_plan
 from pin_host_overlay import prepare_verified_pin_overlay, pin_host_plan
@@ -30,7 +31,9 @@ def main():
     ap.add_argument("--profile-owner",action="store_true",help="Use main original directory owner metadata candidate in an isolated BMS snapshot")
     ap.add_argument("--minutes",type=int,default=30,help="Observe original guest services for 1 to 120 minutes")
     ap.add_argument("--render-fault-trace",action="store_true",help="Observe the first real original RenderService fatal signal and re-deliver it unchanged")
+    ap.add_argument('--mesa-software-display',type=pathlib.Path,help='Use independently verified real Mesa software native-buffer path in isolated original display snapshot')
     cli=ap.parse_args()
+    if cli.mesa_software_display and not(cli.native_display and cli.trace_bms and cli.profile_owner and cli.provision_complete):raise RuntimeError('Mesa uses exact isolated original BMS route')
     if cli.render_fault_trace and not(cli.native_display and cli.trace_bms and cli.profile_owner and cli.provision_complete):raise RuntimeError("Render fault observation requires explicit isolated main native display comparison")
     if not 1<=cli.minutes<=120:raise RuntimeError("Observation duration outside safe range")
     if cli.native_display and (cli.storage_only or not cli.trace_bms):raise RuntimeError("Native display uses isolated non-storage-only trace")
@@ -69,6 +72,12 @@ def main():
     snapshot=',snapshot=on' if cli.trace_bms else ''
     args+=['-drive',f'if=none,id=winmonydata,format=qcow2,file={data_disk}{snapshot}','-device','virtio-blk-pci,drive=winmonydata,serial=WINMONYDATA']
     data_dev='/dev/vd'+chr(ord('b')+len(images))
+    if cli.mesa_software_display:
+        mesa_pkg=prepare_mesa_software(cfg.lab,cli.mesa_software_display)
+        if len(images)>22 or ',' in str(mesa_pkg):raise RuntimeError('Unexpected Mesa package mapping')
+        mesa_dev='/dev/vd'+chr(ord('c')+len(images))
+        args+=['-drive',f'if=none,id=wmmesa,format=raw,readonly=on,file=fat:{mesa_pkg.as_posix()}','-device','virtio-blk-pci,drive=wmmesa,serial=WMMESA']
+
     args+=['-device','virtio-gpu-pci','-device','virtio-keyboard-pci','-device','virtio-mouse-pci'];
     with socket.socket() as reserve:reserve.bind(('127.0.0.1',0));qmp_port=reserve.getsockname()[1]
     args+=['-qmp',f'tcp:127.0.0.1:{qmp_port},server=on,wait=off','-name','HarmonyOS PC1 - actual guest'];args[args.index('-cpu')+1]='cortex-a76';host=__import__('host_resources').discover();hostfree=host.available_mib; guest_mem=cli.memory_mib if cli.memory_mib is not None else (2304 if hostfree>=4608 else 1792 if hostfree>=3000 else 1536); guest_cpus=cli.vcpus if cli.vcpus is not None else 4; assert 1024<=guest_mem<=min(8192,host.memory_mib//2,hostfree-2048), 'Guest memory exceeds host reserve'; assert 1<=guest_cpus<=min(8,max(1,host.logical_cpus-2)), 'Guest vCPU count exceeds host reserve'; args[args.index('-m')+1]=str(guest_mem); args[args.index('-accel')+1]='tcg,thread=multi,tb-size=128' if hostfree<3000 else 'tcg,thread=multi,tb-size=256'; print('WINMONY_HOSTFREE_MIB',hostfree,'GUEST_MIB',guest_mem,'GUEST_VCPUS',guest_cpus,flush=True);args[args.index('-smp')+1]=str(guest_cpus);env=os.environ.copy();env['PATH']=str(cfg.qemu/'bin')+os.pathsep+env.get('PATH','');env['TEMP']=str(cfg.temp);env['TMP']=str(cfg.temp)
@@ -124,6 +133,7 @@ def main():
         if shutil.disk_usage(temporary).free<12*1024**3:raise RuntimeError("Snapshot temporary volume reserve")
         env["TEMP"]=env["TMP"]=env["TMPDIR"]=str(temporary)
         print("WINMONY_SNAPSHOT_TEMP_VOLUME",temporary.drive,flush=True)
+    if cli.mesa_software_display:lines=mesa_stage_plan(lines,mesa_dev)
     script.write_text('\n'.join(lines)+'\n',encoding='utf-8',newline='\n')
     q=queue.Queue();proc=subprocess.Popen([exe]+args,cwd=cfg.lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     def reader():

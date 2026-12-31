@@ -69,6 +69,20 @@ static VkResult winmony_native_stage(WinmonyNativeImage*b,const WinmonyHandlePre
  if(b->fd<0)b->fd=fcntl(h->fd,F_DUPFD_CLOEXEC,0);if(b->fd<0)return VK_ERROR_INVALID_EXTERNAL_HANDLE;b->rowpixels=h->stride/4;
  WN(vkCreateBuffer);WN(vkGetBufferMemoryRequirements);WN(vkAllocateMemory);WN(vkBindBufferMemory);
  VkMemoryRequirements req;
+#ifdef WINMONY_MESA_LAVAPIPE
+ /* A compositor memfd is not necessarily an ICD-exported OPAQUE_FD. Mesa's
+  * software backend uses an ordinary coherent Vulkan staging allocation and
+  * actual CPU copies at ownership-transfer boundaries, never fabricates imports. */
+ VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    .size=(uint64_t)h->stride*h->height,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+ WN_RUN(vkCreateBuffer(b->dev,&bi,NULL,&b->shared));vkGetBufferMemoryRequirements(b->dev,b->shared,&req);
+ uint32_t mi=winmony_memtype(b,req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+ if(mi==UINT32_MAX)return VK_ERROR_FEATURE_NOT_PRESENT;
+ VkMemoryAllocateInfo ma={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=mi};
+ WN_RUN(vkAllocateMemory(b->dev,&ma,NULL,&b->shared_mem));
+ WN_RUN(vkBindBufferMemory(b->dev,b->shared,b->shared_mem,0));
+ fprintf(stderr,"WINMONY_MESA_CPU_STAGE_REAL bytes=%llu\n",(unsigned long long)bi.size);
+#else
  VkExternalMemoryBufferCreateInfo external={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
  VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.pNext=&external,
     .size=(uint64_t)h->stride*h->height,.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
@@ -80,6 +94,7 @@ static VkResult winmony_native_stage(WinmonyNativeImage*b,const WinmonyHandlePre
  VkMemoryAllocateInfo ma=(VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&im,.allocationSize=req.size,.memoryTypeIndex=mi};
  VkResult r=vkAllocateMemory(b->dev,&ma,NULL,&b->shared_mem);if(r!=VK_SUCCESS){close(dupfd);return r;}
  WN_RUN(vkBindBufferMemory(b->dev,b->shared,b->shared_mem,0));
+#endif
  return VK_SUCCESS;
 }
 static VkResult winmony_native_create(WinmonyNativeImage*b,const WinmonyHandlePrefix*h,
@@ -105,6 +120,23 @@ static VkResult winmony_native_create(WinmonyNativeImage*b,const WinmonyHandlePr
 }
 
 
+#ifdef WINMONY_MESA_LAVAPIPE
+static VkResult winmony_mesa_copy_shared(WinmonyNativeImage*b,int upload){
+ if(b->fd<0||!b->shared_mem||!b->rowpixels||!b->height)return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ uint64_t total=(uint64_t)b->rowpixels*4*b->height;
+ if(!total||total>128ull*1024*1024)return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ struct stat st;if(fstat(b->fd,&st)||(uint64_t)st.st_size<total)return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ WN(vkMapMemory);WN(vkUnmapMemory);void*ptr=NULL;
+ VkResult r=vkMapMemory(b->dev,b->shared_mem,0,total,0,&ptr);if(r!=VK_SUCCESS)return r;
+ uint64_t done=0;while(done<total){size_t count=(size_t)(total-done);if(count>1048576)count=1048576;
+  ssize_t n=upload?pread(b->fd,(char*)ptr+done,count,(off_t)done):pwrite(b->fd,(char*)ptr+done,count,(off_t)done);
+  if(n<0&&errno==EINTR)continue;if(n<=0){r=VK_ERROR_INVALID_EXTERNAL_HANDLE;break;}done+=(size_t)n;
+ }
+ vkUnmapMemory(b->dev,b->shared_mem);
+ if(r==VK_SUCCESS)fprintf(stderr,"WINMONY_MESA_CPU_COPY_DONE upload=%d bytes=%llu\n",upload,(unsigned long long)done);
+ return r;
+}
+#endif
 /* upload=1 copies real native contents to the image; upload=0 copies the
  * actual completed image to its shared buffer. The caller supplies the known
  * image layout at this synchronization boundary. Never modifies a protected image.
@@ -116,6 +148,9 @@ static VkResult winmony_native_transfer(WinmonyNativeImage*b,int upload,
  const VkSemaphore*waits,VkSemaphore signal,VkFence fence) {
  if(!b->queue||!b->image||!b->shared||wait_count>64||
     (wait_count&&!waits))return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef WINMONY_MESA_LAVAPIPE
+ if(upload){VkResult copy=winmony_mesa_copy_shared(b,1);if(copy!=VK_SUCCESS)return copy;}
+#endif
  WN(vkCreateCommandPool);WN(vkDestroyCommandPool);WN(vkAllocateCommandBuffers);
  WN(vkBeginCommandBuffer);WN(vkEndCommandBuffer);WN(vkCmdPipelineBarrier);
  WN(vkCmdCopyImageToBuffer);WN(vkCmdCopyBufferToImage);WN(vkQueueSubmit);WN(vkQueueWaitIdle);
@@ -143,6 +178,9 @@ static VkResult winmony_native_transfer(WinmonyNativeImage*b,int upload,
  VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=wait_count,.pWaitSemaphores=waits,.pWaitDstStageMask=stages,.commandBufferCount=1,.pCommandBuffers=&cb,.signalSemaphoreCount=signal?1:0,.pSignalSemaphores=signal?&signal:NULL};
  r=vkQueueSubmit(b->queue,1,&si,fence);if(r!=VK_SUCCESS)goto end;
  r=vkQueueWaitIdle(b->queue);if(r==VK_SUCCESS)b->layout=final_layout;
+#ifdef WINMONY_MESA_LAVAPIPE
+ if(r==VK_SUCCESS&&!upload)r=winmony_mesa_copy_shared(b,0);
+#endif
  end:vkDestroyCommandPool(b->dev,pool,NULL);return r;
 }
 static VkResult winmony_native_acquire(WinmonyNativeImage*b,int fd,VkSemaphore semaphore,VkFence fence) {

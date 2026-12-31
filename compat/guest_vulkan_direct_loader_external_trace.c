@@ -29,10 +29,15 @@ static void trace(const char *fmt,...){
 }
 static void fatal(const char *n){fprintf(stderr,"WINMONY_VK_DIRECT_UNSUPPORTED %s\n",n);abort();}
 static void load(void){
+#ifdef WINMONY_MESA_LAVAPIPE
+ void*l=dlopen("/system/lib64/winmony-mesa/libvulkan_lvp.so",RTLD_NOW|RTLD_LOCAL);
+ trace("WINMONY_VK_BACKEND_REQUEST mesa-lavapipe-cpu");
+#else
  void*l=dlopen("/vendor/lib64/passthrough/libvk_swiftshader.so",RTLD_NOW|RTLD_LOCAL);
  if(!l){trace("WINMONY_VK_DIRECT_VENDOR_OPEN_FAILED %s",dlerror());
     l=dlopen("/system/lib64/libvk_swiftshader.so",RTLD_NOW|RTLD_LOCAL);
  }
+#endif
  if(!l){trace("WINMONY_VK_DIRECT_SYSTEM_OPEN_FAILED %s",dlerror());return;}
  typedef VkResult (VKAPI_PTR *PFN_ICDNegotiate)(uint32_t*);
  PFN_ICDNegotiate negotiate=(PFN_ICDNegotiate)dlsym(l,"vk_icdNegotiateLoaderICDInterfaceVersion");

@@ -10,7 +10,16 @@
 #define CHECK(call) do{VkResult r=(call);if(r!=VK_SUCCESS){fprintf(stderr,"WINMONY_VK_FAILURE %s=%d\n",#call,r);return 4;}}while(0)
 int main(void){ int v12=1,loader=0;
  printf("WINMONY_VK_PATH mesa-lavapipe-direct-icd\n");fflush(stdout);
- void *h=dlopen("libvulkan_lvp.so",RTLD_NOW|RTLD_LOCAL);if(!h){fprintf(stderr,"WINMONY_VK_DLOPEN_FAIL %s\n",dlerror());return 2;}
+#ifdef WINMONY_ORIGINAL_MESA
+ void *thread_symbol=dlsym(RTLD_DEFAULT,"pthread_self");
+ if(!thread_symbol){fprintf(stderr,"WINMONY_MESA_ORIGINAL_THREAD_SYMBOL_MISSING\n");return 2;}
+ /* Guard is a normal direct DT_NEEDED on the RAM copy, not RTLD_GLOBAL leakage. */
+ void *h=dlopen("/system/lib64/winmony-mesa/libvulkan_lvp.so",RTLD_NOW|RTLD_LOCAL);
+ if(h&&dlsym(RTLD_DEFAULT,"pthread_self")!=thread_symbol){fprintf(stderr,"WINMONY_MESA_C_RUNTIME_CHANGED\n");return 2;}
+#else
+ void *h=dlopen("libvulkan_lvp.so",RTLD_NOW|RTLD_LOCAL);
+#endif
+if(!h){fprintf(stderr,"WINMONY_VK_DLOPEN_FAIL %s\n",dlerror());return 2;}
  typedef VkResult (VKAPI_PTR *Negotiate)(uint32_t*);
  Negotiate negotiate=(Negotiate)dlsym(h,"vk_icdNegotiateLoaderICDInterfaceVersion");
  uint32_t iface=5;if(!negotiate)return 3;CHECK(negotiate(&iface));printf("WINMONY_VK_ICD_INTERFACE %u\n",iface);if(iface!=5)return 3;
