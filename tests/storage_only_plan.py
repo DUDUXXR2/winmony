@@ -29,3 +29,19 @@ def storage_only_plan(lines):
         result.append(line)
     if skipped or completed!={"vdi","vulkan"}:raise RuntimeError("Expected known graphics blocks; review source before running")
     return result
+
+def native_display_plan(lines):
+    """Use the already validated virtual VDI/display/input integration while retaining
+    the original firmware Vulkan and graphics libraries. No unavailable external
+    reference library, fake frame, or changed security policy.
+    """
+    start=[i for i,l in enumerate(lines) if l=="mkdir -p vendor/lib64/passthrough system/bin"]
+    end=[i for i,l in enumerate(lines) if l=="echo WINMONY_GRAPHICS_SETUP_REUSED_NOT_REVALIDATED"]
+    if len(start)!=1 or len(end)!=1 or start[0]>=end[0]:raise RuntimeError("Expected exact external Vulkan replacement boundaries")
+    if sum(l=="echo WINMONY_ACTUAL_VDI_OVERLAY_READY" for l in lines)!=1 or sum(l.startswith("/mnt/guest-display-bridge /tmp/run/arena ") for l in lines)!=1:raise RuntimeError("Expected actual VDI/bridge startup")
+    if not any("cp /mnt/libvk_swiftshader.so " in l for l in lines[start[0]:end[0]]):raise RuntimeError("Expected known reference Vulkan replacement")
+    result=list(lines[:start[0]])+["echo WINMONY_ORIGINAL_VULKAN_RETAINED_NO_EXTERNAL_REFERENCE"]+list(lines[end[0]+1:])
+    for i,l in enumerate(result):
+        if l.startswith("if [ ! -e system/bin/hks_compatibility_bin ];"):
+            result[i]='if [ ! -e system/bin/hks_compatibility_bin ]; then if [ -f /mnt/public-ohos-hks_compatibility_bin ]; then cp /mnt/public-ohos-hks_compatibility_bin system/bin/hks_compatibility_bin; chmod 0755 system/bin/hks_compatibility_bin; else echo WINMONY_ORIGINAL_HKS_COMPATIBILITY_BIN_MISSING; fi; fi'
+    return result

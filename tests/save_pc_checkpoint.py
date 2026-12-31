@@ -1,5 +1,5 @@
 """Save a live Winmony overlay as a private, crash-consistent local PC disk."""
-import json
+import argparse,json,shutil
 import os
 from pathlib import Path
 import socket
@@ -10,6 +10,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_config import LocalConfig
+from partition_paths import configured_overflow
 
 
 def request(stream, name, **args):
@@ -27,12 +28,19 @@ def request(stream, name, **args):
 
 
 def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--temporary-dir",type=Path,help="Explicit approved overflow snapshot temp directory for a private experimental checkpoint")
+    cli=ap.parse_args()
     cfg = LocalConfig()
     session = json.loads((ROOT/'.local-state/live-guest-session.json').read_text(encoding='utf-8'))
     run = session['run']
     if not (session['active'] and session.get('trace_bms') and len(run) == 19 and run.isdecimal()):
         raise RuntimeError('Expected an active temporary BMS session')
     pc = cfg.lab/'winmony-data'/'pc'
+    if cli.temporary_dir:
+        pc=cli.temporary_dir.resolve(strict=True)
+        approved={Path(x).resolve().parent for x in configured_overflow().values()}
+        if pc!=cli.temporary_dir or pc.parent not in approved or pc.name!='snapshot-temp':raise RuntimeError('Unexpected checkpoint temp path')
     final = pc / ('bms-' + run + time.strftime('-%Y%m%d-%H%M%S.qcow2'))
     dest = final.with_suffix('.partial')
     if final.exists():
@@ -52,6 +60,9 @@ def main():
             if (disk['drv'] != 'qcow2' or disk['image']['virtual-size'] != 16*1024**3 or
                     disk.get('backing_file_depth') != 1):
                 raise RuntimeError('Expected a temporary 16 GiB PC data disk')
+            # Only copy if space can cover even the entire virtual image plus reserve.
+            if shutil.disk_usage(pc).free<16*1024**3+10*1024**3+512*1024**2:
+                raise RuntimeError('Insufficient safe space for worst-case checkpoint; preserve running guest')
             node = 'wm_copy_' + str(time.time_ns())
             job = node + '_job'
             # Reserve a new file exclusively and never attach the copy as guest storage.
