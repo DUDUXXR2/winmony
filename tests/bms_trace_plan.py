@@ -39,9 +39,9 @@ ACCOUNT_MONITOR = r"""(
             if test -e /tmp/account-init.log && test "$(wc -c </tmp/account-init.log)" -ge 1048576; then break; fi
             printf 'WINMONY_ACCOUNT_SAMPLE=%s\n' "$i" >>/tmp/account-init.log
             timeout 10 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 |
-                grep -iE 'accountmgr/|storage_daemon/|storage_manager/' |
+                grep -iE 'accountmgr/|storage_daemon/StorageDaemon|storage_manager/StorageManager' |
                 grep -iE 'init|create|activate|prepare|GetOsAccountType|tee|kvstore|fscrypt|keymanager|userId|accounttype|4194355|4194349|4194336|fail|error' |
-                grep -viE 'password|passcode|token|secret|credential|key value|key material' |
+                grep -viE 'OpenUuidFile|unknown log|password|passcode|token|secret|credential|key value|key material' |
                 head -c 65536 >>/tmp/account-init.log
             printf '\n' >>/tmp/account-init.log
         fi
