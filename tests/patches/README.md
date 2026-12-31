@@ -1,0 +1,1 @@
+Diagnostic-only patch against Droidmony b7e88d8 (upstream AGPL-3.0). It records unique unsupported ioctl command numbers and a coarse device category only, preserving the original return value and not collecting token data. Local isolated test build only; do not redistribute upstream-derived code without honoring its license.

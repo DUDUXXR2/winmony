@@ -1,0 +1,6 @@
+{
+  "lab_root": "D:/HarmonyPC-VM-Lab",
+  "qemu_root": "D:/path/to/qemu",
+  "firmware_path": "D:/path/to/legally-obtained-matebook-update.zip",
+  "temp_dir": "D:/Temp"
+}

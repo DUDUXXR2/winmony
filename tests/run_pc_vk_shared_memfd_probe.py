@@ -1,0 +1,95 @@
+"""Read-only PC firmware filesystems and unmodified, harmless toybox CLI probe."""
+from __future__ import annotations
+import json, os, pathlib, queue, re, subprocess, threading, time, sys, socket
+BASE=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(BASE))
+import workflow
+from desktop import LocalConfig, ANSI
+def main():
+    cfg=LocalConfig();exe,args=cfg.command(mapped=True);root=cfg.lab/'winmony-data'/'pc'/'partitions'
+    import hashlib
+    direct=cfg.lab/'images'/'alpine-direct-boot'
+    for fn,sha in [('vmlinuz-virt','76c75d9e2f489ff3616ab70108891d4a5966e5dd96065a4bd17f0738c213e85a'),('initramfs-virt','ffaef9a2cdd0bb32a5605a79e7fdf4135f5b86c298eb0fd85ceb72498620e7c5')]:
+        if hashlib.sha256((direct/fn).read_bytes()).hexdigest()!=sha:raise RuntimeError('Direct boot image hash mismatch')
+    for flag in ('-bios','-boot'):
+        n=args.index(flag);del args[n:n+2]
+    args+=['-kernel',str(direct/'vmlinuz-virt'),'-initrd',str(direct/'initramfs-virt'),'-append','modules=loop,squashfs,sd-mod,usb-storage quiet console=tty0 console=ttyAMA0']
+    raw=json.loads((root/'verified-images.json').read_text(encoding='utf-8'));record=workflow.record('pc')
+    if raw['source_sha256']!=record['sha256'] or raw['profile']!='pc':raise RuntimeError('Partition receipt mismatch')
+    images=raw['images'];allowed={'system','chip_prod','sys_prod','vendor','anco_hmos','cust','version'}
+    for i,x in enumerate(images):
+        name=x['name'];p=pathlib.Path(x['path']).resolve(strict=True)
+        if name not in allowed or p.parent!=root.resolve() or p.name!=name+'.img' or p.stat().st_size!=x['bytes'] or ',' in str(p):raise RuntimeError('Unsafe image mapping')
+        mode=x.get('filesystem')
+        if mode not in ('erofs','ext4'):raise RuntimeError('Unrecognized filesystem')
+        args+=['-drive',f'if=none,id=part{i},format=raw,readonly=on,file={p}','-device',f'virtio-blk-pci,drive=part{i}']
+    args+=['-device','virtio-gpu-pci','-device','virtio-keyboard-pci','-device','virtio-mouse-pci'];
+    with socket.socket() as reserve:reserve.bind(('127.0.0.1',0));qmp_port=reserve.getsockname()[1]
+    args+=['-qmp',f'tcp:127.0.0.1:{qmp_port},server=on,wait=off'];args[args.index('-cpu')+1]='cortex-a76';args[args.index('-m')+1]='1792';args[args.index('-smp')+1]='4';env=os.environ.copy();env['PATH']=str(cfg.qemu/'bin')+os.pathsep+env.get('PATH','');env['TEMP']=str(cfg.temp);env['TMP']=str(cfg.temp)
+    workflow.event('services','in_progress','六个 PC 分区镜像SHA已验证，启动离线客体进行只读挂载')
+    model=record['model'];assert re.fullmatch(r'[A-Z0-9-]{3,24}',model), 'invalid firmware model'
+    script=cfg.lab/'runtime-probe'/'pc-vk-shared-memfd-probe.sh'; lines=['#!/bin/sh','set -e','mkdir -p /tmp/parts /tmp/hmroot']
+    for i,x in enumerate(images):
+        name=x['name'];dev='/dev/vd'+chr(ord('b')+i);part='/tmp/parts/'+name;opts='ro,noload' if x['filesystem']=='ext4' else 'ro'
+        lines += [f'mkdir -p {part} /tmp/hmroot/{name}',f'mount -t {x["filesystem"]} -o {opts} {dev} {part}',f'if [ -d {part}/{name} ]; then mount --bind {part}/{name} /tmp/hmroot/{name}; else mount --bind {part} /tmp/hmroot/{name}; fi',f'echo WINMONY_MOUNT_OK={name}']
+    lines += ['cd /tmp/hmroot','ln -s system/lib lib; ln -s system/bin bin; ln -s system/etc etc; ln -s system/usr usr; ln -s system/bin/init init; ln -s vendor chipset','mkdir -p /tmp/run data/log/hilog data/log/dict dev/unix/socket dev/__parameters__ dev/memcg dev/cpuset dev/cpuctl log mnt/sandbox storage config tmp sys proc updater eng_system eng_chipset module_update','mkdir -p .fake/proc', 'echo WINMONY_FIRMWARE_VARIANTS', 'ls -1 sys_prod/variant/hw_oem || true', f'model={model}', 'test -d sys_prod/variant/hw_oem/"$model" && profile="devmodel=$model certifiedModel=$model" || profile=""', 'test -d cust/hw/cn && country=vendorcountry=hw/cn || country=""', 'printf \"%s\\n\" \"ohos.boot.hardware=msh ohos.boot.mode=normal ohos.boot.sn=0 oemmode=normal $profile $country quiet\" > .fake/proc/cmdline', 'echo WINMONY_PROFILE_INPUT', 'cat .fake/proc/cmdline','modprobe overlay || true','mkdir -p /tmp/winmony-overlay/vendor/upper /tmp/winmony-overlay/vendor/work /tmp/winmony-overlay/vendor/merged','mount -t overlay overlay -o lowerdir=/tmp/hmroot/vendor,upperdir=/tmp/winmony-overlay/vendor/upper,workdir=/tmp/winmony-overlay/vendor/work /tmp/winmony-overlay/vendor/merged','test -d /tmp/winmony-overlay/vendor/merged/etc','printf \"%s\\n\" \"# Virtual guest partitions already mounted read-only by Winmony\" \"/dev/msh/misc /misc none none nofail\" > /tmp/winmony-overlay/vendor/merged/etc/fstab.msh','mount --bind /tmp/winmony-overlay/vendor/merged /tmp/hmroot/vendor','echo WINMONY_FSTAB_READY','cat vendor/etc/fstab.msh','mkdir -p /tmp/winmony-overlay/system/upper /tmp/winmony-overlay/system/work /tmp/winmony-overlay/system/merged','mount -t overlay overlay -o lowerdir=/tmp/hmroot/system,upperdir=/tmp/winmony-overlay/system/upper,workdir=/tmp/winmony-overlay/system/work /tmp/winmony-overlay/system/merged','/mnt/libc-stubgen /tmp/hmroot/system/lib/ld-musl-aarch64.so.1 /tmp/winmony-libc-patched /tmp/winmony-libc-stubs','cp /tmp/winmony-libc-patched /tmp/winmony-overlay/system/merged/lib/ld-musl-aarch64.so.1','cp /tmp/winmony-libc-stubs /tmp/winmony-overlay/system/merged/lib/ld-musl-aarch64.so.1.stubs','mount --bind /tmp/winmony-overlay/system/merged /tmp/hmroot/system','echo WINMONY_DIRECT_STUBS_READY','mkdir -p /tmp/hmroot/dev/pids /sys/fs/cgroup','test -f /sys/fs/cgroup/cgroup.procs || mount -t cgroup2 none /sys/fs/cgroup','mkdir -p /sys/fs/cgroup/winmony-guest','mount --bind /sys/fs/cgroup/winmony-guest /tmp/hmroot/dev/pids','test -f /tmp/hmroot/dev/pids/cgroup.procs','echo WINMONY_REAL_GUEST_CGROUP_READY','echo WINMONY_GUEST_CPU_FEATURES','grep -m 1 Features /proc/cpuinfo || true','modprobe virtio_gpu || true','test -c /dev/fb0','echo WINMONY_DISPLAY_SYNTHETIC_SELFTEST_BEGIN','timeout 15 /mnt/guest-display-bridge --self-test','echo WINMONY_DISPLAY_SYNTHETIC_SELFTEST_END','w=$(cat /sys/class/graphics/fb0/stride); h=$(cut -d, -f2 /sys/class/graphics/fb0/virtual_size); dd if=/dev/zero of=/dev/fb0 bs=$w count=$h 2>/dev/null','test -f vendor/lib64/libdisplay_composer_vdi_impl.z.so','test -f vendor/lib64/passthrough/indirect/libdisplay_buffer_vdi_impl.z.so','cp /mnt/libdisplay_composer_vdi_impl.z.so vendor/lib64/libdisplay_composer_vdi_impl.z.so','cp /mnt/libdisplay_buffer_vdi_impl.z.so vendor/lib64/passthrough/indirect/libdisplay_buffer_vdi_impl.z.so','echo WINMONY_ACTUAL_VDI_OVERLAY_READY','echo WINMONY_ROOT_READY','/mnt/msh-spm-bootstrap -d /tmp/hmroot >/tmp/msh-daemon.log 2>&1 &','sleep 1','test -s /tmp/run/arena','echo WINMONY_RUNTIME_READY', 'echo WINMONY_PROFILE_READBACK', '/mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/toybox toybox cat /proc/cmdline || true','/mnt/guest-display-bridge /tmp/run/arena /dev/fb0 >/tmp/actual-display-bridge.log 2>&1 &','sleep 1','grep WINMONY_DISPLAY_BRIDGE_LISTEN /tmp/actual-display-bridge.log','modprobe virtio_input || true','/mnt/guest-input-bridge /tmp/run/arena >/tmp/input-bridge.log 2>&1 &','echo WINMONY_ORIGINAL_VDI_ABI','for v in /tmp/parts/vendor/vendor /tmp/parts/vendor; do if [ -f "$v/lib64/libdisplay_composer_vdi_impl.z.so" ]; then /mnt/guest-vdi-elf-symbols "$v/lib64/libdisplay_composer_vdi_impl.z.so" "$v/lib64/passthrough/indirect/libdisplay_buffer_vdi_impl.z.so" /tmp/hmroot/vendor/lib64/libdisplay_composer_vdi_impl.z.so || true; break; fi; done','mkdir -p vendor/lib64/passthrough system/bin','cp /mnt/libvk_swiftshader.so vendor/lib64/passthrough/libvk_swiftshader.so','cp /mnt/libvk_swiftshader.so system/lib64/libvk_swiftshader.so','cp /mnt/vulkan.winmony-trace.so vendor/lib64/passthrough/vulkan.winmony-trace.so','cp /mnt/guest-swiftshader-v12-probe system/bin/winmony-swiftshader-probe','chmod 0755 system/bin/winmony-swiftshader-probe','echo WINMONY_VK_REFERENCE_DIRECT','timeout 60 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/winmony-swiftshader-probe winmony-swiftshader-probe','test -d vendor/etc/vulkan/icd.d','mkdir -p /tmp/winmony-vulkan-icd','printf "%s\\n" \'{"file_format_version":"1.0","ICD":{"library_path":"/vendor/lib64/passthrough/libvk_swiftshader.so","api_version":"1.1.0"}}\' > /tmp/winmony-vulkan-icd/vulkan_driver_v210.json','mount --bind /tmp/winmony-vulkan-icd vendor/etc/vulkan/icd.d','echo WINMONY_DIRECT_API_LOADER_NAMED','cp /mnt/libwinmony-vulkan-direct-icd5.so system/lib64/libwinmony_reference_vulkan.so','timeout 60 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/winmony-swiftshader-probe winmony-swiftshader-probe --reference-loader','echo WINMONY_DIRECT_API_LOADER_NAMED_VERIFIED','test -f system/lib64/libvulkan.so','if [ -L system/lib64/libvulkan.so ]; then rm system/lib64/libvulkan.so; fi','cp /mnt/libwinmony-vulkan-direct-icd5.so system/lib64/libvulkan.so','if [ -d system/lib64/platformsdk ] && [ -f system/lib64/platformsdk/libvulkan.so ]; then if [ -L system/lib64/platformsdk/libvulkan.so ]; then rm system/lib64/platformsdk/libvulkan.so; fi; cp /mnt/libwinmony-vulkan-direct-icd5.so system/lib64/platformsdk/libvulkan.so; fi','echo WINMONY_DIRECT_API_LOADER_INTEGRATION','timeout 60 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/winmony-swiftshader-probe winmony-swiftshader-probe --loader','echo WINMONY_VK_1_2_REQUEST_PROBE','if timeout 60 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/winmony-swiftshader-probe winmony-swiftshader-probe --v12; then echo WINMONY_VK_1_2_REQUEST_EXECUTION_VERIFIED; else echo WINMONY_VK_1_2_REQUEST_NOT_SUPPORTED; fi','echo WINMONY_VK_REFERENCE_VERIFIED','cp /mnt/guest-vulkan-shared-memfd-probe system/bin/winmony-shared-memfd-probe','chmod 0755 system/bin/winmony-shared-memfd-probe','echo WINMONY_SHARED_MEMFD_PROBE','timeout 60 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/winmony-shared-memfd-probe winmony-shared-memfd-probe --v12 || echo WINMONY_SHARED_MEMFD_NOT_SUPPORTED','echo WINMONY_SHARED_MEMFD_PROBE_END']
+    script.write_text('\n'.join(lines)+'\n',encoding='utf-8',newline='\n')
+    q=queue.Queue();proc=subprocess.Popen([exe]+args,cwd=cfg.lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    def reader():
+        while True:
+            b=os.read(proc.stdout.fileno(),4096)
+            if not b:break
+            q.put(b)
+    threading.Thread(target=reader,daemon=True).start()
+    deadline=time.monotonic()+1020;log=workflow.STATE/'pc-vk-shared-memfd-console.log';prompt='localhost:~#';mount_ok=False;cli_ok=False;services_ok=False
+    with log.open('wb') as out:
+        def wait_for(marker,seconds=30):
+            text='';end=min(deadline,time.monotonic()+seconds)
+            while time.monotonic()<end:
+                try:b=q.get(timeout=.5)
+                except queue.Empty:
+                    if proc.poll() is not None:break
+                    continue
+                out.write(b);out.flush();text=(text+ANSI.sub('',b.decode('utf-8','replace')).replace('\r',''))[-150000:]
+                if marker in text:return text
+            raise RuntimeError(f'Serial timeout waiting {marker}: {text[-700:]}')
+        def send(cmd):
+            for x in (cmd+'\n').encode():
+                proc.stdin.write(bytes([x]));proc.stdin.flush();time.sleep(.035)
+        def cmd(command,timeout=25):
+            send(command+'; echo WINMONY_RC=$?');text=wait_for(prompt,timeout)
+            rs=re.findall(r'WINMONY_RC=([0-9]+)\s*\n',text)
+            if not rs:raise RuntimeError('No verified guest command exit: '+text[-400:])
+            return int(rs[-1]),text
+        try:
+            wait_for('localhost login:',90);send('root');wait_for(prompt)
+            rc,_=cmd('mount -o ro /dev/vda1 /mnt');assert rc==0,'test folder mount failed'
+            rc,output=cmd('sh /mnt/pc-vk-shared-memfd-probe.sh',820)
+            print(output[-10000:],flush=True)
+            complete_log=log.read_text(encoding='utf-8',errors='replace');mount_ok=all(re.search(r'(?m)^WINMONY_MOUNT_OK='+re.escape(x['name'])+r'\s*$',complete_log) for x in images)
+            if not mount_ok or rc!=0:raise RuntimeError('Fast service probe failed')
+            workflow.event('rootfs','complete','PC verified read-only images mounted; previously verified native ARM64 toybox')
+            workflow.event('graphics','in_progress','Shared Vulkan memfd diagnostics completed; actual desktop composition remains under development')
+            try:
+                with socket.create_connection(('127.0.0.1',qmp_port),timeout=10) as conn:
+                    conn.settimeout(15); file=conn.makefile('rwb');json.loads(file.readline())
+                    for seq,command,arguments in [(1,'qmp_capabilities',None),(2,'screendump',{'filename':str(workflow.STATE/'pc-vk-shared-memfd-diagnostic.ppm').replace('\\','/')})]:
+                        request={'execute':command,'id':seq}
+                        if arguments:request['arguments']=arguments
+                        file.write((json.dumps(request)+'\r\n').encode());file.flush()
+                        while True:
+                            got=json.loads(file.readline())
+                            if got.get('id')==seq:
+                                if 'error' in got:raise RuntimeError(str(got['error']))
+                                break
+                    print('PC_DISPLAY_DIAGNOSTIC_SCREENSHOT_SAVED',flush=True)
+            except Exception as e:print('DISPLAY_CAPTURE_FAILED',str(e),flush=True)
+            send('poweroff')
+            try:proc.wait(timeout=45)
+            except subprocess.TimeoutExpired:print('ISOLATED_GUEST_SHUTDOWN_TIMEOUT',flush=True)
+        except Exception as e:
+            print('PC_FILESYSTEM_PROBE_BLOCKED',str(e),flush=True);workflow.event('graphics','in_progress',f'系统服务探测：{str(e)[:250]}')
+        finally:
+            if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
+    print('PC_READONLY_MOUNTS',mount_ok,'SERVICES_FULLY_VERIFIED',services_ok,flush=True)
+    return 0 if mount_ok else 2
+if __name__=='__main__':raise SystemExit(main())

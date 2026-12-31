@@ -1,0 +1,72 @@
+"""Read-only PC firmware filesystems and unmodified, harmless toybox CLI probe."""
+from __future__ import annotations
+import json, os, pathlib, queue, re, subprocess, threading, time, sys
+BASE=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(BASE))
+import workflow
+from desktop import LocalConfig, ANSI
+def main():
+    cfg=LocalConfig();exe,args=cfg.command(mapped=True);root=cfg.lab/'winmony-data'/'pc'/'partitions'
+    raw=json.loads((root/'verified-images.json').read_text(encoding='utf-8'));record=workflow.record('pc')
+    if raw['source_sha256']!=record['sha256'] or raw['profile']!='pc':raise RuntimeError('Partition receipt mismatch')
+    images=raw['images'];allowed={'system','chip_prod','sys_prod','vendor','anco_hmos','cust','version'}
+    for i,x in enumerate(images):
+        name=x['name'];p=pathlib.Path(x['path']).resolve(strict=True)
+        if name not in allowed or p.parent!=root.resolve() or p.name!=name+'.img' or p.stat().st_size!=x['bytes'] or ',' in str(p):raise RuntimeError('Unsafe image mapping')
+        mode=x.get('filesystem')
+        if mode not in ('erofs','ext4'):raise RuntimeError('Unrecognized filesystem')
+        args+=['-drive',f'if=none,id=part{i},format=raw,readonly=on,file={p}','-device',f'virtio-blk-pci,drive=part{i}']
+    args[args.index('-m')+1]='1536';args[args.index('-smp')+1]='4';env=os.environ.copy();env['PATH']=str(cfg.qemu/'bin')+os.pathsep+env.get('PATH','');env['TEMP']=str(cfg.temp);env['TMP']=str(cfg.temp)
+    workflow.event('services','in_progress','六个 PC 分区镜像SHA已验证，启动离线客体进行只读挂载')
+    model=record['model'];assert re.fullmatch(r'[A-Z0-9-]{3,24}',model), 'invalid firmware model'
+    script=cfg.lab/'runtime-probe'/'pc-longboot-probe.sh'; lines=['#!/bin/sh','set -e','mkdir -p /tmp/parts /tmp/hmroot']
+    for i,x in enumerate(images):
+        name=x['name'];dev='/dev/vd'+chr(ord('b')+i);part='/tmp/parts/'+name;opts='ro,noload' if x['filesystem']=='ext4' else 'ro'
+        lines += [f'mkdir -p {part} /tmp/hmroot/{name}',f'mount -t {x["filesystem"]} -o {opts} {dev} {part}',f'if [ -d {part}/{name} ]; then mount --bind {part}/{name} /tmp/hmroot/{name}; else mount --bind {part} /tmp/hmroot/{name}; fi',f'echo WINMONY_MOUNT_OK={name}']
+    lines += ['cd /tmp/hmroot','ln -s system/lib lib; ln -s system/bin bin; ln -s system/etc etc; ln -s system/usr usr; ln -s system/bin/init init; ln -s vendor chipset','mkdir -p /tmp/run data/log/hilog data/log/dict dev/unix/socket dev/__parameters__ dev/memcg dev/cpuset dev/cpuctl log mnt/sandbox storage config tmp sys proc updater eng_system eng_chipset module_update','mkdir -p .fake/proc', 'echo WINMONY_FIRMWARE_VARIANTS', 'ls -1 sys_prod/variant/hw_oem || true', f'model={model}', 'test -d sys_prod/variant/hw_oem/"$model" && profile="devmodel=$model certifiedModel=$model" || profile=""', 'test -d cust/hw/cn && country=vendorcountry=hw/cn || country=""', 'printf \"%s\\n\" \"ohos.boot.hardware=msh ohos.boot.mode=normal $profile $country quiet\" > .fake/proc/cmdline', 'echo WINMONY_PROFILE_INPUT', 'cat .fake/proc/cmdline','modprobe overlay || true','mkdir -p /tmp/winmony-overlay/vendor/upper /tmp/winmony-overlay/vendor/work /tmp/winmony-overlay/vendor/merged','mount -t overlay overlay -o lowerdir=/tmp/hmroot/vendor,upperdir=/tmp/winmony-overlay/vendor/upper,workdir=/tmp/winmony-overlay/vendor/work /tmp/winmony-overlay/vendor/merged','test -d /tmp/winmony-overlay/vendor/merged/etc','printf \"%s\\n\" \"# Virtual guest partitions already mounted read-only by Winmony\" \"/dev/msh/misc /misc none none nofail\" > /tmp/winmony-overlay/vendor/merged/etc/fstab.msh','mount --bind /tmp/winmony-overlay/vendor/merged /tmp/hmroot/vendor','echo WINMONY_FSTAB_READY','cat vendor/etc/fstab.msh','mkdir -p /tmp/winmony-overlay/system/upper /tmp/winmony-overlay/system/work /tmp/winmony-overlay/system/merged','mount -t overlay overlay -o lowerdir=/tmp/hmroot/system,upperdir=/tmp/winmony-overlay/system/upper,workdir=/tmp/winmony-overlay/system/work /tmp/winmony-overlay/system/merged','/mnt/libc-stubgen /tmp/hmroot/system/lib/ld-musl-aarch64.so.1 /tmp/winmony-libc-patched /tmp/winmony-libc-stubs','cp /tmp/winmony-libc-patched /tmp/winmony-overlay/system/merged/lib/ld-musl-aarch64.so.1','cp /tmp/winmony-libc-stubs /tmp/winmony-overlay/system/merged/lib/ld-musl-aarch64.so.1.stubs','mount --bind /tmp/winmony-overlay/system/merged /tmp/hmroot/system','echo WINMONY_DIRECT_STUBS_READY','echo WINMONY_ROOT_READY','/mnt/msh-spm-bootstrap -d /tmp/hmroot >/tmp/msh-daemon.log 2>&1 &','sleep 1','test -s /tmp/run/arena','echo WINMONY_RUNTIME_READY', 'echo WINMONY_PROFILE_READBACK', '/mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/toybox toybox cat /proc/cmdline || true','env PATH=/system/bin:/bin:/sbin /mnt/msh-spm-bootstrap 1/tmp/hmroot /system/bin/init /bin/init --second-stage 0 >/tmp/init.log 2>&1 &','echo INIT_PID=$!','sleep 30','echo WINMONY_SAMPLE_30S','ps | grep -E "init|hilogd|samgr|appspawn|render_service|ueventd|watchdog|faultlogger" || true','sleep 45','echo WINMONY_SAMPLE_75S','ps | grep -E "init|hilogd|samgr|appspawn|render_service|ueventd|watchdog|faultlogger" || true','sleep 45','echo WINMONY_SAMPLE_120S','ps | grep -E "init|hilogd|samgr|appspawn|render_service|ueventd|watchdog|faultlogger" || true','echo WINMONY_INIT_LOG','tail -n 45 /tmp/init.log || true','tail -n 45 /tmp/run/rt.log || true','echo WINMONY_ABI_TRACE','grep -E "WINMONY_SPM_BOOTSTRAP" /tmp/init.log /tmp/run/rt.log || true','echo WINMONY_KMSG','cat /tmp/run/kmsg || true','echo WINMONY_CONFIG_PATHS','ls -ld /tmp/hmroot/etc/init /tmp/hmroot/system/etc/init /tmp/hmroot/vendor/etc/init /tmp/hmroot/chip_prod/etc/init /tmp/hmroot/sys_prod/etc/init || true','ls -l /tmp/run /tmp/hmroot/dev/unix/socket || true','echo WINMONY_SERVICE_PROBE_DONE']
+    script.write_text('\n'.join(lines)+'\n',encoding='utf-8',newline='\n')
+    q=queue.Queue();proc=subprocess.Popen([exe]+args,cwd=cfg.lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    def reader():
+        while True:
+            b=os.read(proc.stdout.fileno(),4096)
+            if not b:break
+            q.put(b)
+    threading.Thread(target=reader,daemon=True).start()
+    deadline=time.monotonic()+420;log=workflow.STATE/'pc-longboot-console.log';prompt='localhost:~#';mount_ok=False;cli_ok=False;services_ok=False
+    with log.open('wb') as out:
+        def wait_for(marker,seconds=30):
+            text='';end=min(deadline,time.monotonic()+seconds)
+            while time.monotonic()<end:
+                try:b=q.get(timeout=.5)
+                except queue.Empty:
+                    if proc.poll() is not None:break
+                    continue
+                out.write(b);out.flush();text=(text+ANSI.sub('',b.decode('utf-8','replace')).replace('\r',''))[-150000:]
+                if marker in text:return text
+            raise RuntimeError(f'Serial timeout waiting {marker}: {text[-700:]}')
+        def send(cmd):
+            for x in (cmd+'\n').encode():
+                proc.stdin.write(bytes([x]));proc.stdin.flush();time.sleep(.035)
+        def cmd(command,timeout=25):
+            send(command+'; echo WINMONY_RC=$?');text=wait_for(prompt,timeout)
+            rs=re.findall(r'WINMONY_RC=([0-9]+)\s*\n',text)
+            if not rs:raise RuntimeError('No verified guest command exit: '+text[-400:])
+            return int(rs[-1]),text
+        try:
+            wait_for('localhost login:',90);send('root');wait_for(prompt)
+            rc,_=cmd('mount -o ro /dev/vda1 /mnt');assert rc==0,'test folder mount failed'
+            rc,output=cmd('sh /mnt/pc-longboot-probe.sh',260)
+            print(output[-10000:],flush=True)
+            complete_log=log.read_text(encoding='utf-8',errors='replace');mount_ok=all(re.search(r'(?m)^WINMONY_MOUNT_OK='+re.escape(x['name'])+r'\s*$',complete_log) for x in images)
+            if not mount_ok or rc!=0:raise RuntimeError('Fast service probe failed')
+            workflow.event('rootfs','complete','PC verified read-only images mounted; previously verified native ARM64 toybox')
+            workflow.event('services','in_progress','Four vCPU and batched service initialization completed; desktop services not yet confirmed')
+            send('poweroff')
+            try:proc.wait(timeout=45)
+            except subprocess.TimeoutExpired:print('ISOLATED_GUEST_SHUTDOWN_TIMEOUT',flush=True)
+        except Exception as e:
+            print('PC_FILESYSTEM_PROBE_BLOCKED',str(e),flush=True);workflow.event('services','blocked',f'系统服务探测：{str(e)[:250]}')
+        finally:
+            if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
+    print('PC_READONLY_MOUNTS',mount_ok,'SERVICES_FULLY_VERIFIED',services_ok,flush=True)
+    return 0 if mount_ok else 2
+if __name__=='__main__':raise SystemExit(main())

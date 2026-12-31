@@ -1,0 +1,55 @@
+--- a/runtime/arena.h
++++ b/runtime/arena.h
+@@ -20,7 +20,7 @@
+ struct Thread{ Work wq; Proc*p; u64 tp; u32 ev; u32 looper; Q todo; Txn*stack; bool waiting,procwork,deferred; Work done; u32 ndone; u32 err; u32 pad; u64 token,ftoken; u32 rpid; u32 otid; u64 otoken,oftoken; Thread*nx; };   // token: of the caller being served; otoken: this thread's own, if it has set one
+ 
+ struct Proc{ u32 pid; int ctx; bool used,dead; u32 euid; u64 ubase,size; u64 cap; Q todo; Work waiting; int nwait,maxth,started,requested; Buf*bufs; Thread*th[64]; u32 nexth; u32 pins; char label[96]; int idx; u64 freeasync; Death*told; };
+-struct Perm{ u32 token; u32 bits[64]; Perm*nx; };
++struct Perm{ u32 token; u32 bits[64]; Perm*nx; bool spm; u32 uid,attr,index,idtype,name_size; u16 apl,distribution; u64 owner; char name[256]; };
+ struct Exec{ u32 pid; bool ns; Ids ids; };
+ struct Net{ u32 ids,up,addr,link; u64 l[256]; };                        // the pretended interfaces, a bit each: switched on, has its address, logged in; and who listens (net.cc)
+ struct Task{ u32 pid,uid,gid; char ctx[96]; };                         // who a process says it is, for those who ask the socket
+--- a/runtime/binder.cc
++++ b/runtime/binder.cc
+@@ -142,11 +142,37 @@
+ 
+ // ---- tokens ---- who asks, in HarmonyOS' own terms (the interface of /dev/access_token_id, see kernel/ohos/access_tokenid.c)
+ struct Pq{ u32 token,op; u8 yes; }; static Perm**pslot(u32 t){ return &A->perm[(t*2654435761u)>>22]; }
++// Winmony isolated SPM bootstrap compatibility. ABI: OpenHarmony security_access_token 17d88bfb (Apache-2.0).
++// Only the actual original init process may write/read this bootstrap registry. Unknown extended policy and refcount operations fail closed.
++struct SpmWire {u32 version,uid,token,attr,index,name_size;u64 name_off;u16 apl,distribution;u32 idtype;u64 owner;u32 perm_size,ext_size;u64 perm_off,ext_off,content;u32 reserved[32];};
++struct SpmBatch {u8 count,idx_err,pad[6];}; struct SpmQuery {u32 token,pad;SpmWire entry;};
++static_assert(sizeof(SpmWire)==208&&sizeof(SpmBatch)==8&&sizeof(SpmQuery)==216);
++static bool spm_guest_copy(u64 at,void*buffer,u64 size,bool write=false){if(!at||at+size<at||size>4096)return false;struct Iov{u64 base,len;};Iov l{(u64)buffer,size},r{at,size};return sc(write?271:270,sc(N_getpid),(u64)&l,1,(u64)&r,1,0)==(i64)size;}
++static bool spm_device(u64 fd){char path[64]="/proc/self/fd/",digits[24],target[128];char*w=path+14;u64 v=fd;int n=0;do{digits[n++]=(char)('0'+v%10);v/=10;}while(v);while(n)*w++=digits[--n];*w=0;i64 r=sc(N_readlinkat,-100,(u64)path,(u64)target,127);if(r<=0)return false;target[r]=0;return pre(target,"/memfd:access_token");}
++static bool spm_trusted(){return A->init_pid&&mypid()==A->init_pid;}
++static Perm*spm_find(u32 token){Perm*p=*pslot(token);while(p&&p->token!=token)p=p->nx;return p;}
++struct SpmPending {SpmWire wire;char name[256];u32 bits[64];Perm*dest;};
++static i64 spm_batch(u32 cmd,u64 arg){SpmBatch h{};if(!spm_guest_copy(arg,&h,sizeof(h))||!h.count||h.count>50)return -EINVAL;const bool add=cmd==0xc0084110;u64 size=sizeof(SpmPending)*h.count;i64 mem=sc(N_mmap,0,size,3,0x22,-1,0);if(mem<0)return mem;auto*rows=(SpmPending*)mem;memset(rows,0,size);i64 rc=0;u8 index=0;
++    for(u8 i=0;i<h.count;i++){index=i;auto&r=rows[i];if(!spm_guest_copy(arg+8+208ul*i,&r.wire,sizeof(SpmWire))){rc=-EFAULT;break;}auto&v=r.wire;
++      if(v.version!=1||!v.token||!v.name_size||v.name_size>sizeof(r.name)||v.perm_size!=256||v.name_off!=0||v.perm_off!=v.name_size||v.ext_off!=(u64)v.name_size+v.perm_size||!v.content||v.content+v.ext_off<v.content){rc=-EINVAL;break;}if(v.ext_size){rc=-EOPNOTSUPP;break;}
++      bool bad=false;for(u32 x:v.reserved)if(x)bad=true;for(u8 j=0;j<i;j++)if(rows[j].wire.token==v.token)bad=true;if(bad){rc=-EINVAL;break;}
++      if(!spm_guest_copy(v.content,r.name,v.name_size)||!spm_guest_copy(v.content+v.perm_off,r.bits,256)){rc=-EFAULT;break;}
++      bool name=false;for(u32 j=0;j<v.name_size;j++)if(r.name[j])name=true;if(!name){rc=-EINVAL;break;}}
++    if(!rc){lock(A->l);u8 allocated=0;
++      for(u8 i=0;i<h.count;i++){index=i;auto&r=rows[i];Perm*p=spm_find(r.wire.token);if(add&&p){rc=-EEXIST;break;}if(!add&&(!p||!p->spm)){rc=-ENODATA;break;}if(add){if(!A->sperm.free&&A->sperm.top>=(OFF_DATA-OFF_PERM)/sizeof(Perm)){rc=-ENOMEM;break;}p=anew<Perm>();allocated++;}r.dest=p;}
++      if(rc){if(add)for(u8 i=0;i<allocated;i++)adel(rows[i].dest);}else for(u8 i=0;i<h.count;i++){auto&r=rows[i];auto&p=*r.dest;auto&v=r.wire;if(add){p.token=v.token;p.uid=v.uid;p.nx=*pslot(v.token);*pslot(v.token)=&p;}p.spm=true;p.attr=v.attr;p.index=v.index;p.apl=v.apl;p.distribution=v.distribution;p.idtype=v.idtype;p.owner=v.owner;p.name_size=v.name_size;memset(p.name,0,sizeof(p.name));memcpy(p.name,r.name,v.name_size);memcpy(p.bits,r.bits,256);}
++      unlock(A->l);if(!rc){static u32 accepted=0;u32 old=__atomic_fetch_add(&accepted,h.count,__ATOMIC_RELAXED);if(old==0||old/64!=(old+h.count)/64)say("WINMONY_SPM_BOOTSTRAP accepted=%d\n",(u64)old+h.count);}}
++    if(rc)spm_guest_copy(arg+1,&index,1,true);sc(N_munmap,mem,size);return rc;}
++static i64 spm_ioctl(u32 cmd,u64 arg){if(!spm_trusted())return -EPERM;if(cmd==0xc0084110||cmd==0xc0084111)return spm_batch(cmd,arg);
++    if(cmd==0x40044113){u32 token;if(!spm_guest_copy(arg,&token,4))return -EFAULT;lock(A->l);Perm**q=pslot(token);while(*q&&(*q)->token!=token)q=&(*q)->nx;if(!*q||!(*q)->spm){unlock(A->l);return -ENODATA;}Perm*p=*q;*q=p->nx;adel(p);unlock(A->l);return 0;}
++    if(cmd==0x80d84112){SpmQuery q{};if(!spm_guest_copy(arg,&q,sizeof(q)))return -EFAULT;auto&v=q.entry;if(v.version!=1||v.content!=arg+216||v.name_off!=0||v.perm_off!=v.name_size||v.ext_off!=(u64)v.name_size+v.perm_size)return -EINVAL;char payload[512]={};u32 len=0;lock(A->l);Perm*p=spm_find(q.token);if(!p||!p->spm){unlock(A->l);return -ENODATA;}if(v.name_size<p->name_size||v.perm_size<256){unlock(A->l);return -EINVAL;}v.uid=p->uid;v.token=p->token;v.attr=p->attr;v.index=p->index;v.name_size=p->name_size;v.apl=p->apl;v.distribution=p->distribution;v.idtype=p->idtype;v.owner=p->owner;v.perm_size=256;v.ext_size=0;v.name_off=0;v.perm_off=p->name_size;v.ext_off=p->name_size+256;memset(v.reserved,0,sizeof(v.reserved));memcpy(payload,p->name,p->name_size);memcpy(payload+p->name_size,p->bits,256);len=p->name_size+256;unlock(A->l);if(!spm_guest_copy(v.content,payload,len,true)||!spm_guest_copy(arg,&q,sizeof(q),true))return -EFAULT;return 0;}
++    return -EOPNOTSUPP;}
++
+ static i64 token_ioctl(u32 c,u64 a){ Local*l=loc(); Thread*th=0; if(l->p[0]){ lock(A->l); th=me(l->p[0]); unlock(A->l); } if(th)own(th); u32 tid=(u32)sc(N_gettid); bool first=tid==l->pid; switch(c&255){ case 1: *(u64*)a=th&&th->otoken?th->otoken:ids.token; return 0; case 3: *(u64*)a=th?th->oftoken:0; return 0; case 2: if(first||!th){ ids.token=*(u64*)a; if(th)th->otoken=0; } else { th->otoken=*(u64*)a; th->otid=tid; } return 0; case 4: if(th){ th->oftoken=*(u64*)a; th->otid=tid; } return 0;
+-  case 5:{ u32*d=(u32*)a; lock(A->l); Perm*p=*pslot(d[0]); while(p&&p->token!=d[0])p=p->nx; if(!p){ p=anew<Perm>(); p->token=d[0]; p->nx=*pslot(d[0]); *pslot(d[0])=p; } unlock(A->l); memcpy(p->bits,d+1,256); return 0; }
+-  case 6:{ u32 t=*(u32*)a; lock(A->l); Perm**q=pslot(t); while(*q&&(*q)->token!=t)q=&(*q)->nx; if(*q){ Perm*p=*q; *q=p->nx; adel(p); } unlock(A->l); return 0; }
+-  case 7: case 8:{ Pq*q=(Pq*)a; if(q->op>=2048)return -EINVAL; lock(A->l); Perm*p=*pslot(q->token); while(p&&p->token!=q->token)p=p->nx; i64 r=p?0:(c&255)==8?-ENODATA:0; if(p){ if((c&255)==7)r=p->bits[q->op/32]>>(q->op%32)&1; else if(q->yes)p->bits[q->op/32]|=1u<<(q->op%32); else p->bits[q->op/32]&=~(1u<<(q->op%32)); } unlock(A->l); return r; } } return -ENOTTY; }
+-bool binder_ioctl(u64 fd,u32 cmd,u64 arg,i64&r){ u32 ty=cmd>>8&255; if((ty=='A'||ty=='b')&&!arena_have())return false; if(ty=='A'){ u32 n=cmd&255; if(n<1||n>8)return false; r=token_ioctl(cmd,arg); return true; } if(ty!='b')return false;
++  case 5:{ u32*d=(u32*)a; lock(A->l); Perm*p=*pslot(d[0]); while(p&&p->token!=d[0])p=p->nx; if(p&&p->spm&&!spm_trusted()){unlock(A->l);return -EPERM;} if(!p){ p=anew<Perm>(); p->token=d[0]; p->nx=*pslot(d[0]); *pslot(d[0])=p; } unlock(A->l); memcpy(p->bits,d+1,256); return 0; }
++  case 6:{ u32 t=*(u32*)a; lock(A->l); Perm**q=pslot(t); while(*q&&(*q)->token!=t)q=&(*q)->nx; if(*q){ Perm*p=*q; if(p->spm&&!spm_trusted()){unlock(A->l);return -EPERM;} *q=p->nx; adel(p); } unlock(A->l); return 0; }
++  case 7: case 8:{ Pq*q=(Pq*)a; if(q->op>=2048)return -EINVAL; lock(A->l); Perm*p=*pslot(q->token); while(p&&p->token!=q->token)p=p->nx; i64 r=p?0:(c&255)==8?-ENODATA:0; if(p){ if((c&255)==8&&p->spm&&!spm_trusted()){unlock(A->l);return -EPERM;} if((c&255)==7)r=p->bits[q->op/32]>>(q->op%32)&1; else if(q->yes)p->bits[q->op/32]|=1u<<(q->op%32); else p->bits[q->op/32]&=~(1u<<(q->op%32)); } unlock(A->l); return r; } } return -ENOTTY; }
++bool binder_ioctl(u64 fd,u32 cmd,u64 arg,i64&r){ u32 ty=cmd>>8&255; if((ty=='A'||ty=='b')&&!arena_have())return false; if(ty=='A'){ u32 n=cmd&255; if(n>=16&&n<=25){if(!spm_device(fd))return false;r=spm_ioctl(cmd,arg);return true;} if(n<1||n>8)return false; r=token_ioctl(cmd,arg); return true; } if(ty!='b')return false;
+   if(cmd==0x40086200||cmd==0x40046201||cmd==0x40086201||cmd==0xc0086202||cmd==0x40086203)return false;   // the same letter is used by the kernel's dma-bufs: sync, name, fences out and in
+   Local*l=loc(); int c=ctx_of(fd); if(c<0)return false; Proc*p=l->p[c]; lock(A->l); Thread*th=me(p); unlock(A->l); r=0;
+   switch(cmd&255){ case 1:{ Bwr*b=(Bwr*)arg; if(b->wsize>b->wdone)r=do_write(p,th,b); if(r){ b->rdone=0; return true; } if(b->rsize>b->rdone)r=do_read(p,th,b,false); return true; }
