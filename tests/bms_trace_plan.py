@@ -55,15 +55,30 @@ SCENE_MONITOR = r"""(
     umask 077
     for i in $(seq 1 120); do
         if pidof hilogd >/dev/null; then
-            timeout 7200 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'SceneBoard|sceneboard|SettingsData|settingsdata|ProcessBundleInstallStatus|CheckSoEncryption|checkSoEncryptedFunc|CheckCriticalAppAreInstalled' 2>/tmp/scene-install-error.log |
+            timeout 7200 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'SceneBoard|sceneboard|SettingsData|settingsdata|ProcessBundleInstallStatus|CheckCriticalAppAreInstalled' 2>/tmp/scene-install-error.log |
                 head -c 2097152 > /tmp/scene-install.log
-            break
+            [ -s /tmp/scene-install.log ] && break
         fi
         sleep 1
     done
 ) </dev/null >/tmp/scene-install-monitor.log 2>&1 &"""
 
+# Generic original installer stage messages are correlated by timestamp/TID
+# with the separate exact SceneBoard query. Keep both regexes short.
+SCENE_NATIVE_MONITOR = r"""(
+    umask 077
+    for i in $(seq 1 120); do
+        if pidof hilogd >/dev/null; then
+            timeout 7200 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'CreateBundleAndDataDir|ExtractModule|CheckSoEncryption|CODE_CRYPTO|checkSoEncryptedFunc' 2>/tmp/scene-native-error.log |
+                head -c 2097152 > /tmp/scene-native.log
+            [ -s /tmp/scene-native.log ] && break
+        fi
+        sleep 1
+    done
+) </dev/null >/tmp/scene-native-monitor.log 2>&1 &"""
+
 READ_ONLY_ACTIONS = {
+    "scene_native_trace": """if test -r /tmp/scene-native.log; then echo WINMONY_ORIGINAL_NATIVE_INSTALL; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-native.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 25 | cut -c1-340; echo WINMONY_ORIGINAL_NATIVE_RECENT; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-native.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | tail -n 60 | cut -c1-340; else echo WINMONY_NATIVE_CAPTURE_UNAVAILABLE; fi; if test -s /tmp/scene-native-error.log; then echo WINMONY_NATIVE_MONITOR_STATUS; grep -iE 'invalid|regex|length|argument|failed|error' /tmp/scene-native-error.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 8 | cut -c1-200; fi; true""",
     "scene_install_trace": """if test -r /tmp/scene-install.log; then echo WINMONY_ORIGINAL_SCENE_INSTALL; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-install.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 50 | cut -c1-340; echo WINMONY_ORIGINAL_SCENE_RECENT; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-install.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | tail -n 80 | cut -c1-340; else echo WINMONY_SCENE_CAPTURE_UNAVAILABLE; fi; if test -s /tmp/scene-install-error.log; then echo WINMONY_SCENE_MONITOR_STATUS; grep -iE 'invalid|regex|length|argument|failed|error' /tmp/scene-install-error.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 8 | cut -c1-200; fi; true""",
     "account_init_early": """if test -r /tmp/account-init.log; then echo WINMONY_ACCOUNT_FIRST_SAMPLES; grep -iE 'accountmgr/|storage_daemon/|storage_manager/' /tmp/account-init.log | head -n 130 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
     "account_init_type": """if test -r /tmp/account-init.log; then grep -iE 'GetOsAccountType|TEE|accountType|4194355|Create.*Account|Init.*Account|PrepareUser|ActivateUser' /tmp/account-init.log | awk '!seen[$0]++' | head -n 100 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
@@ -88,5 +103,7 @@ def trace_bms_plan(lines,scene_monitor=False):
     result.insert(i,BEFORE_INIT)
     result.insert(i+3,AFTER_INIT)
     result.insert(i+4,ACCOUNT_MONITOR)
-    if scene_monitor:result.insert(i+5,SCENE_MONITOR)
+    if scene_monitor:
+        result.insert(i+5,SCENE_MONITOR)
+        result.insert(i+6,SCENE_NATIVE_MONITOR)
     return result
