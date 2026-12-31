@@ -143,9 +143,27 @@ static const char *account_db_scope(const char *p) {
     }
     return nullptr;
 }
-static const char *account_db_at(i64 fd,const char *p) {
+// Fixed path classes only; never expose installed names, data contents, IDs,
+// or credential paths from the actual original bundle manager.
+static const char *bms_install_scope(const char *p) {
+    if(!p)return nullptr;
+    if(eq(p,"/system/lib64/libcode_crypto_metadata_process_utils.z.so"))return "codecrypto-lib";
+    if(account_under(p,"/system/app/SceneBoard"))return "scene-source";
+    if(account_under(p,"/system/app/SettingsData"))return "settings-source";
+    if(account_under(p,"/data/service/el1/public/bms/bundle_manager_service/app_copy_temp"))return "bms-copy-temp";
+    if(account_under(p,"/data/service/el1/public/bms/bundle_manager_service/app_temp"))return "bms-app-temp";
+    if(account_under(p,"/data/app/el1/bundle/public/com.ohos.sceneboard"))return "scene-bundle";
+    if(account_under(p,"/data/app/el1/bundle/public/com.ohos.settingsdata"))return "settings-bundle";
+    if(account_under(p,"/data/app/el1/bundle"))return "app-bundle";
+    if(account_under(p,"/data/storage/el1/bundle"))return "storage-bundle";
+    if(account_under(p,"/data/app/el2"))return "app-user-storage";
+    if(account_under(p,"/data/service/el1/public/profiles"))return "profile-store";
+    return nullptr;
+}
+using ScopeFn=const char *(*)(const char *);
+static const char *scoped_at(i64 fd,const char *p,ScopeFn scope) {
     if(!p||!*p)return nullptr;
-    if(*p=='/')return account_db_scope(p);
+    if(*p=='/')return scope(p);
     char path[512];i64 n;
     if(fd==-100) {n=sc(17,(u64)path,500);if(n<=1)return nullptr;--n;}
     else if(fd>=0){char link[48]="/proc/self/fd/";*num(link+14,(u64)fd)=0;n=sc(N_readlinkat,-100,(u64)link,(u64)path,500);}
@@ -154,14 +172,26 @@ static const char *account_db_at(i64 fd,const char *p) {
     n=back(path,n);if(n<=0||n>500)return nullptr;path[n]=0;
     int l=strlen(p);if(n+l+2>=512)return nullptr;
     if(path[n-1]!='/')path[n++]='/';memcpy(path+n,p,l+1);
-    return account_db_scope(path);
+    return scope(path);
 }
 static void observe_account_db(u64 *x,i64 result) {
     const u64 nr=x[8];
     // All directory creation/ownership calls and failed path lookups only.
     if(nr!=34&&nr!=53&&nr!=54&&!(result<0&&(nr==48||nr==56||nr==79||nr==291||nr==439)))return;
-    if(const char *scope=account_db_at((i64)(i32)x[0],(const char*)x[1]))
+    if(const char *scope=scoped_at((i64)(i32)x[0],(const char*)x[1],account_db_scope))
         say("WMACCOUNTDB pid=%d uid=%d gid=%d scope=%s nr=%d rc=%d\n",(u64)mypid(),(u64)ids.e,(u64)ids.ge,scope,nr,result);
+}
+static void observe_install_paths(u64 *x,i64 result) {
+    const u64 nr=x[8];
+    if(nr!=34&&nr!=48&&nr!=53&&nr!=54&&nr!=56&&nr!=78&&nr!=79&&nr!=291&&nr!=439)return;
+    if(result>=0&&nr!=56)return;
+    const char *arg=(const char*)x[1];
+    if(result>=0&&arg&&*arg!='/'&&!account_under(arg,"system/app/SceneBoard")&&!account_under(arg,"system/app/SettingsData")&&!eq(arg,"system/lib64/libcode_crypto_metadata_process_utils.z.so")&&!eq(arg,"SceneBoard.hap")&&!eq(arg,"SettingsData.hap")&&!eq(arg,"libcode_crypto_metadata_process_utils.z.so"))return;
+    const char *scope=scoped_at((i64)(i32)x[0],arg,bms_install_scope);
+    if(!scope)return;
+    // Observe failures and actual source/metadata-library opens, not all app file IO.
+    if(result>=0&&!(nr==56&&(eq(scope,"scene-source")||eq(scope,"settings-source")||eq(scope,"codecrypto-lib"))))return;
+    say("WMBMSPATH pid=%d uid=%d gid=%d scope=%s nr=%d rc=%d\n",(u64)mypid(),(u64)ids.e,(u64)ids.ge,scope,nr,result);
 }
 #endif
 
@@ -198,6 +228,7 @@ extern "C" i64 rt_sys(u64 *x) {
 #ifdef WINMONY_PROFILE_OWNER
     result = profile_owner(x, result);
     observe_account_db(x,result);
+    observe_install_paths(x,result);
 #endif
 #ifdef WINMONY_ACCOUNT_OWNER
     result = account_directory_owner(x,result);

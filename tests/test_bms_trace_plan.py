@@ -17,7 +17,9 @@ class TracePlanTests(unittest.TestCase):
         self.assertIn(SCENE_MONITOR,out)
         self.assertIn("CheckCriticalAppAreInstalled",SCENE_MONITOR)
         self.assertIn("head -c 2097152",SCENE_MONITOR)
-        self.assertIn("foundation/BMS",SCENE_MONITOR)
+        self.assertIn("foundation/BMS",READ_ONLY_ACTIONS["scene_install_trace"])
+        self.assertIn("CODE_CRYPTO",READ_ONLY_ACTIONS["scene_install_trace"])
+        self.assertIn("scene-install-error.log",SCENE_MONITOR)
         self.assertNotIn("bm install",SCENE_MONITOR)
     def test_fail_closed_on_unknown_init(self):
         with self.assertRaises(RuntimeError):trace_bms_plan(["echo INIT_PID=$!"])

@@ -32,12 +32,14 @@ def main():
     ap.add_argument("--original-fscrypt-early",action="store_true",help="Use original pre-init job to configure verified encryption before storage start")
     ap.add_argument("--native-display",action="store_true",help="Use real virtual display/input bridge and retain original firmware Vulkan, no external reference")
     ap.add_argument("--profile-owner",action="store_true",help="Use main original directory owner metadata candidate in an isolated BMS snapshot")
+    ap.add_argument("--bms-install-path-trace-sha256",help="Select the explicitly staged SHA256-verified profile-owner runtime with fixed BMS installation path observation")
     ap.add_argument("--account-db-trace-sha256",help="Select the explicitly staged and SHA256-verified original profile-owner account DB diagnostic runtime")
     ap.add_argument("--minutes",type=int,default=30,help="Observe original guest services for 1 to 120 minutes")
     ap.add_argument("--render-fault-trace",action="store_true",help="Observe the first real original RenderService fatal signal and re-deliver it unchanged")
     ap.add_argument('--mesa-software-display',type=pathlib.Path,help='Use independently verified real Mesa software native-buffer path in isolated original display snapshot')
     cli=ap.parse_args()
-    if cli.account_db_trace_sha256 and not(cli.restore_checkpoint_sha256 and cli.profile_owner):raise RuntimeError("Account DB candidate requires explicit checkpoint restore")
+    if cli.account_db_trace_sha256 and cli.bms_install_path_trace_sha256:raise RuntimeError("Choose exactly one optional runtime candidate")
+    if (cli.account_db_trace_sha256 or cli.bms_install_path_trace_sha256) and not(cli.restore_checkpoint_sha256 and cli.profile_owner):raise RuntimeError("Diagnostic runtime candidate requires explicit checkpoint restore")
     if cli.restore_checkpoint_sha256 and not(cli.trace_bms and cli.profile_owner and cli.native_display and cli.provision_complete and cli.mesa_software_display and cli.snapshot_temp_dir):raise RuntimeError('Checkpoint restore requires the verified original Mesa BMS snapshot route')
     if cli.mesa_software_display and not(cli.native_display and cli.trace_bms and cli.profile_owner and cli.provision_complete):raise RuntimeError('Mesa uses exact isolated original BMS route')
     if cli.render_fault_trace and not(cli.native_display and cli.trace_bms and cli.profile_owner and cli.provision_complete):raise RuntimeError("Render fault observation requires explicit isolated main native display comparison")
@@ -82,9 +84,11 @@ def main():
     if cli.restore_checkpoint_sha256:
         subprocess.run([str(cfg.qemu/'bin'/'qemu-img.exe'),'check','-q',str(data_disk)],env={**os.environ,'PATH':str(cfg.qemu/'bin')+os.pathsep+os.environ.get('PATH','')},check=True)
         print('WINMONY_PRIVATE_CHECKPOINT_SHA_AND_QCOW2_VERIFIED',flush=True)
-    if cli.account_db_trace_sha256:
-        trace_runtime=cfg.lab/'runtime-probe'/'msh-bms-owner-account-db'
-        if (not re.fullmatch(r'[0-9a-f]{64}',cli.account_db_trace_sha256) or not trace_runtime.is_file() or trace_runtime.resolve(strict=True)!=trace_runtime or sha256_file(trace_runtime)!=cli.account_db_trace_sha256):raise RuntimeError('Unverified account DB trace candidate')
+    if cli.account_db_trace_sha256 or cli.bms_install_path_trace_sha256:
+        candidate_sha256=cli.bms_install_path_trace_sha256 or cli.account_db_trace_sha256
+        candidate_name='msh-bms-owner-bms-path' if cli.bms_install_path_trace_sha256 else 'msh-bms-owner-account-db'
+        trace_runtime=cfg.lab/'runtime-probe'/candidate_name
+        if (not re.fullmatch(r'[0-9a-f]{64}',candidate_sha256) or not trace_runtime.is_file() or trace_runtime.resolve(strict=True)!=trace_runtime or sha256_file(trace_runtime)!=candidate_sha256):raise RuntimeError('Unverified diagnostic runtime candidate')
     if cli.trace_bms and not (cfg.lab/'runtime-probe'/('msh-account-owner' if cli.account_owner_trace else 'msh-storage-trace' if cli.storage_trace else 'msh-bms-owner' if cli.profile_owner else 'msh-bms-trace')).is_file():raise RuntimeError('Build diagnostic runtime first')
     snapshot=',snapshot=on' if cli.trace_bms else ''
     args+=['-drive',f'if=none,id=winmonydata,format=qcow2,file={data_disk}{snapshot}','-device','virtio-blk-pci,drive=winmonydata,serial=WINMONYDATA']
@@ -134,7 +138,7 @@ def main():
         lines.insert(idx[0], "timeout 300 /mnt/guest-render-fault-probe >/tmp/original-render-fault.log 2>&1 &")
     if cli.trace_bms:lines=trace_bms_plan(lines,scene_monitor=bool(cli.restore_checkpoint_sha256))
     if cli.profile_owner:
-        owner_runtime="/mnt/msh-bms-owner-account-db" if cli.account_db_trace_sha256 else "/mnt/msh-bms-owner"
+        owner_runtime="/mnt/msh-bms-owner-bms-path" if cli.bms_install_path_trace_sha256 else "/mnt/msh-bms-owner-account-db" if cli.account_db_trace_sha256 else "/mnt/msh-bms-owner"
         lines=[line.replace("/mnt/msh-bms-trace",owner_runtime) for line in lines]
     if cli.storage_trace:lines=[line.replace('/mnt/msh-bms-trace','/mnt/msh-account-owner' if cli.account_owner_trace else '/mnt/msh-storage-trace') for line in lines]
     if cli.provision_complete:

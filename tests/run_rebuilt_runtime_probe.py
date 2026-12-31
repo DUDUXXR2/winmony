@@ -8,8 +8,9 @@ from serial_receipt import tagged_command,completed_receipt
 from run_pc_isolated_fscrypt_probe import verified,ISO
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");ap.add_argument("--storage-trace",action="store_true");ap.add_argument("--runtime-candidate",type=Path);ap.add_argument("--account-owner",action="store_true");ap.add_argument("--account-db-trace",action="store_true",help="Test metadata-only account DB mkdir success and failure in an empty guest");ap.add_argument("--virtgpu-candidate",type=Path,help="Only query actual Virgl guest capabilities; never equate this to rendered desktop");ap.add_argument("--virtgpu-venus",action="store_true",help="Check exposed Venus capset, not actual Vulkan rendering");a=ap.parse_args();
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");ap.add_argument("--storage-trace",action="store_true");ap.add_argument("--runtime-candidate",type=Path);ap.add_argument("--account-owner",action="store_true");ap.add_argument("--account-db-trace",action="store_true",help="Test metadata-only account DB mkdir success and failure in an empty guest");ap.add_argument("--bms-install-path-trace",action="store_true",help="Test real BMS path metadata observation on empty synthetic fixture paths");ap.add_argument("--virtgpu-candidate",type=Path,help="Only query actual Virgl guest capabilities; never equate this to rendered desktop");ap.add_argument("--virtgpu-venus",action="store_true",help="Check exposed Venus capset, not actual Vulkan rendering");a=ap.parse_args();
     if a.account_db_trace and (not a.runtime_candidate or a.account_owner or a.storage_trace or a.bms_trace or a.virtgpu_candidate or a.software_provision):raise RuntimeError("Account DB trace needs an explicit standalone candidate")
+    if a.bms_install_path_trace and (not a.runtime_candidate or a.account_db_trace or a.account_owner or a.storage_trace or a.bms_trace or a.virtgpu_candidate or a.software_provision):raise RuntimeError("BMS path trace needs an explicit standalone candidate")
     if a.virtgpu_venus and not a.virtgpu_candidate:raise RuntimeError("Venus test requires a capability probe")
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True);llvm=a.llvm.resolve(strict=True);repo=Path(__file__).resolve().parents[1]
     if any(x.drive.upper()!="D:" for x in (lab,qemu,llvm)):raise RuntimeError("D: only")
@@ -20,7 +21,7 @@ def main():
     if not bridge.is_relative_to(lab):raise RuntimeError("Candidate must be under the lab")
     tag=uuid.uuid4().hex[:12];build=lab/"build"/("runtime-smoke-"+tag);build.mkdir(parents=True)
     env=os.environ.copy();env["TEMP"]=env["TMP"]=r"D:\ToolCache\Temp";env["PATH"]=str(qemu/"bin")+os.pathsep+str(llvm/"bin")+os.pathsep+env.get("PATH","")
-    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests"/("account-db-trace-smoke.S" if a.account_db_trace else "account-owner-smoke.S" if a.account_owner else "storage-trace-smoke.S" if a.storage_trace else "bms-trace-smoke.S" if a.bms_trace else "loader-smoke.S")),"-o",str(build/"hello.o")],env=env,check=True)
+    subprocess.run([str(llvm/"bin/clang.exe"),"-target","aarch64-linux-gnu","-c",str(repo/"tests"/("bms-install-path-trace-smoke.S" if a.bms_install_path_trace else "account-db-trace-smoke.S" if a.account_db_trace else "account-owner-smoke.S" if a.account_owner else "storage-trace-smoke.S" if a.storage_trace else "bms-trace-smoke.S" if a.bms_trace else "loader-smoke.S")),"-o",str(build/"hello.o")],env=env,check=True)
     subprocess.run([str(llvm/"bin/ld.lld.exe"),"-static","-o",str(build/"hello"),str(build/"hello.o")],env=env,check=True)
     import shutil
     for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",chosen_runtime),("guest-display-bridge",bridge)):
@@ -70,11 +71,21 @@ def main():
         try:
             wait(lambda s:True if "localhost login:" in s else None,180);send("root");wait(lambda s:True if "localhost:~#" in s else None,60);trusted=True
             receipt("mkdir -p /mnt /tmp/smoke && mount -o ro /dev/vda1 /mnt && cp /mnt/input-hello /tmp/smoke/hello && chmod 0755 /tmp/smoke/hello",60)
+            if a.bms_install_path_trace:receipt("mkdir -p /tmp/smoke/system/app/SceneBoard; : > /tmp/smoke/system/app/SceneBoard/SceneBoard.hap",30)
             if a.account_db_trace:receipt("mkdir -p /tmp/smoke/data/service/el1/public/database/os_account_mgr_service",30)
             if a.account_owner:receipt("mkdir -p /tmp/smoke/data/service/el1/public/account && chmod 0750 /tmp/smoke/data/service/el1/public/account",30)
             result=receipt("/mnt/input-msh-spm-bootstrap /tmp/smoke /hello hello",90)
             if not re.search(r"(?m)^WINMONY_LOADER_OK\s*$",result):raise RuntimeError("Missing genuine ELF loader output")
             print("WINMONY_REBUILT_RUNTIME_EXECUTION_PASS",flush=True)
+            if a.bms_install_path_trace:
+                if not re.search(r"(?m)^WMBMSPATH .*scope=bms-copy-temp nr=34 rc=-2\s*$",result):raise RuntimeError("Missing actual failed copy temp mkdir")
+                if not re.search(r"(?m)^WMBMSPATH .*scope=scene-source nr=56 rc=[0-9]+\s*$",result):raise RuntimeError("Missing actual successful source open")
+                matches=re.findall(r"(?m)^WMBMSPATH .*",result)
+                if len(matches)!=2 or any("/data/" in x or "/system/" in x or "other-nonexistent" in x for x in matches):raise RuntimeError("Unexpected diagnostic path disclosure")
+                send("poweroff")
+                if proc.wait(timeout=45)!=0:raise RuntimeError("Isolated BMS path trace guest failed shutdown")
+                trusted=False;print("WINMONY_SYNTHETIC_BMS_INSTALL_PATH_TRACE_PASS_NOT_ACTUAL_INSTALL",log,flush=True)
+                return 0
             if a.account_db_trace:
                 if not re.search(r"(?m)^WMACCOUNTDB .*scope=account-db-kvdb nr=34 rc=-2\s*$",result):raise RuntimeError("Missing actual failed account mkdir metadata")
                 if not re.search(r"(?m)^WMACCOUNTDB .*scope=account-db-kvdb nr=34 rc=0\s*$",result):raise RuntimeError("Missing actual successful relative account mkdir metadata")
