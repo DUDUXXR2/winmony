@@ -8,7 +8,7 @@ from serial_receipt import tagged_command,completed_receipt
 from run_pc_isolated_fscrypt_probe import verified,ISO
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument("--lab",type=Path,required=True);ap.add_argument("--qemu",type=Path,required=True);ap.add_argument("--llvm",type=Path,required=True);ap.add_argument("--display-bridge",type=Path,help="Explicit candidate bridge under the lab");ap.add_argument("--require-vsync-pressure",action="store_true");ap.add_argument("--bms-trace",action="store_true",help="Use diagnostic runtime and verify an actual translated BMS openat failure");ap.add_argument("--software-provision",action="store_true",help="Test new local software-only keys in isolated guest RAM; no real device identity");a=ap.parse_args()
     lab=a.lab.resolve(strict=True);qemu=a.qemu.resolve(strict=True);llvm=a.llvm.resolve(strict=True);repo=Path(__file__).resolve().parents[1]
     if any(x.drive.upper()!="D:" for x in (lab,qemu,llvm)):raise RuntimeError("D: only")
     runtime=lab/"runtime-probe"
@@ -21,6 +21,7 @@ def main():
     import shutil
     for name,src in (("hello",build/"hello"),("msh-spm-bootstrap",runtime/("msh-bms-trace" if a.bms_trace else "msh-spm-bootstrap")),("guest-display-bridge",bridge)):
         shutil.copy2(src,build/("input-"+name))
+    if a.software_provision:shutil.copy2(repo/"compat/provision_droidmony_software_instance.sh",build/"input-provision.sh")
     iso=verified(lab/"images"/ISO);kernel=verified(lab/"images/alpine-direct-boot/vmlinuz-virt");initrd=verified(lab/"images/alpine-direct-boot/initramfs-virt")
     args=[str(qemu/"bin/qemu-system-aarch64.exe"),"-L",str(qemu/"share/qemu"),"-machine","virt","-accel","tcg,thread=multi,tb-size=128","-cpu","cortex-a76","-smp","2","-m","1024","-kernel",str(kernel),"-initrd",str(initrd),"-append","modules=loop,squashfs,sd-mod,usb-storage quiet console=tty0 console=ttyAMA0","-drive",f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={iso}","-device","virtio-scsi-pci","-device","scsi-cd,drive=cd","-drive",f"if=none,id=probe,format=raw,readonly=on,file=fat:{build.as_posix()}","-device","virtio-blk-pci,drive=probe","-device","virtio-gpu-pci","-display","none","-serial","stdio","-monitor","none","-nic","none","-no-reboot"]
     proc=subprocess.Popen(args,cwd=lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
@@ -70,6 +71,14 @@ def main():
             if not re.search(r"(?m)^WINMONY_DISPLAY_PROTOCOL_SELFTEST_OK [0-9]+x[0-9]+\s*$",display):raise RuntimeError("Missing display protocol test marker")
             if a.require_vsync_pressure and not re.search(r"(?m)^WINMONY_VSYNC_BACKPRESSURE_PASS\s*$",display):raise RuntimeError("Missing actual VSYNC backpressure marker")
             print("WINMONY_SYNTHETIC_GUEST_DISPLAY_PROTOCOL_PASS_NOT_DESKTOP",flush=True)
+            if a.software_provision:
+                receipt("mkdir -p /tmp/winiso /tmp/hmroot/data && mount -t iso9660 -o ro /dev/sr0 /tmp/winiso && apk add --no-network --repository /tmp/winiso/apks openssl",90)
+                provision=receipt("sh /mnt/input-provision.sh /tmp/hmroot/data/.winmony-software-chip",150)
+                if not re.search(r"(?m)^WINMONY_DROIDMONY_NEW_SOFTWARE_INSTANCE_PROVISIONED\s*$",provision):raise RuntimeError("Missing genuine software-only provision result")
+                refusal=receipt("sh /mnt/input-provision.sh /tmp/hmroot/data/.winmony-software-chip; rc=$?; test \"$rc\" = 21",45)
+                if not re.search(r"(?m)^WINMONY_EXISTING_SOFTWARE_CHIP_NOT_REPLACED\s*$",refusal):raise RuntimeError("No existing test instance refusal")
+                print("WINMONY_SYNTHETIC_SOFTWARE_INSTANCE_PROVISION_PASS",flush=True)
+
             send("poweroff");proc.wait(timeout=45);trusted=False
         finally:
             if proc.poll() is None:
