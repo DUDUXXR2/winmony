@@ -6,6 +6,7 @@ BASE=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(BASE))
 import workflow
 from desktop import LocalConfig, ANSI
 def main():
+    sys.stdout.reconfigure(errors='backslashreplace')
     ap=argparse.ArgumentParser(description='Run against a separately verified encrypted Winmony guest disk')
     ap.add_argument('--data-disk', required=True, type=pathlib.Path)
     cli=ap.parse_args()

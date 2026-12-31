@@ -1,6 +1,6 @@
 """Real fscrypt test using only a newly created isolated QCOW2, verified Alpine and signed APK."""
 from __future__ import annotations
-import argparse, hashlib, json, os, pathlib, queue, re, shutil, subprocess, threading, time, uuid
+import argparse, codecs, hashlib, json, os, pathlib, queue, re, shutil, subprocess, sys, threading, time, uuid
 from serial_receipt import tagged_command, completed_receipt
 
 ISO="alpine-virt-3.25.1-aarch64.iso"
@@ -23,15 +23,32 @@ done
 test -n "$dev"
 test -b "$dev"
 test -z "$(awk -v d="$dev" '$1==d {print $0}' /proc/mounts)"
-if blkid "$dev" >/tmp/old-blkid 2>&1; then echo WINMONY_REFUSE_EXISTING_FILESYSTEM; exit 11; fi
+# BusyBox blkid may return 0 on a blank device. Inspect the actual signature
+# output rather than equating its exit code with the presence of a filesystem.
+blkid_rc=0
+blkid "$dev" >/tmp/old-blkid 2>/tmp/old-blkid.err || blkid_rc=$?
+echo "WINMONY_BLKID_RC=$blkid_rc"
+signature=$(cat /tmp/old-blkid)
+printf 'WINMONY_BLKID_OUTPUT=%s\n' "$signature"
+test ! -s /tmp/old-blkid.err
+case "$signature" in ""|"$dev:") ;; *) echo WINMONY_REFUSE_EXISTING_FILESYSTEM; exit 11;; esac
 echo "WINMONY_NEW_DATA_DISK_VERIFIED=$dev"
+# ext4 may be modular in the Alpine direct-boot guest. Load it before
+# checking the actual kernel's published feature set.
+modprobe ext4
+echo WINMONY_KERNEL_EXT4_FEATURES
+cat /proc/filesystems
+ls -l /sys/fs/ext4/features
 test -e /sys/fs/ext4/features/encryption
 cat /sys/fs/ext4/features/encryption
 mkdir -p /tmp/winiso /tmp/wmdata
 mount -t iso9660 -o ro /dev/sr0 /tmp/winiso
 test -f /tmp/winiso/apks/aarch64/APKINDEX.tar.gz
 # Alpine must verify package signatures; never use --allow-untrusted.
-apk add --no-network --repository /tmp/winiso/apks e2fsprogs /mnt/fscryptctl-1.3.0-r0.apk
+test -f /mnt/community/aarch64/APKINDEX.tar.gz
+test -f /mnt/community/aarch64/fscryptctl-1.3.0-r0.apk
+: > /tmp/winmony-repositories
+apk add --no-network --repositories-file /tmp/winmony-repositories --repository /tmp/winiso/apks --repository /mnt/community e2fsprogs fscryptctl=1.3.0-r0
 command -v mkfs.ext4
 command -v fscryptctl
 mkfs.ext4 -F -O encrypt -L WINMONYDATA "$dev"
@@ -86,6 +103,7 @@ def verified(p):
  return p
 
 def main():
+ sys.stdout.reconfigure(errors="backslashreplace")
  ap=argparse.ArgumentParser(description=__doc__)
  ap.add_argument("--lab",type=pathlib.Path,required=True)
  ap.add_argument("--qemu",type=pathlib.Path,required=True)
@@ -95,8 +113,8 @@ def main():
  if shutil.disk_usage(lab).free<10*1024**3:raise RuntimeError("Insufficient D: free-space reserve")
  root=lab/"winmony-data"/"pc"; root.mkdir(parents=True,exist_ok=True)
  tag=uuid.uuid4().hex[:12]; disk=root/f"winmony-desktop-data-fscrypt-{tag}.qcow2"
- offline=lab/"fscrypt-probe"/"offline"; apk=offline/"fscryptctl-1.3.0-r0.apk"
- if not apk.is_file():raise RuntimeError("Missing signed Alpine fscryptctl package")
+ offline=lab/"fscrypt-probe"/"offline"; community=offline/"community/aarch64"; apk=community/"fscryptctl-1.3.0-r0.apk"
+ if not apk.is_file() or not (community/"APKINDEX.tar.gz").is_file():raise RuntimeError("Missing signed Alpine fscryptctl package or signed repository index")
  iso=verified(lab/"images"/ISO); kernel=verified(lab/"images/alpine-direct-boot/vmlinuz-virt"); initrd=verified(lab/"images/alpine-direct-boot/initramfs-virt")
  img=qemu/"bin/qemu-img.exe"; exe=qemu/"bin/qemu-system-aarch64.exe"
  if not(img.is_file() and exe.is_file()):raise RuntimeError("Missing QEMU executables")
@@ -108,6 +126,15 @@ def main():
  subprocess.run([str(img),"create","-f","qcow2",str(disk),"16G"],check=True,env=env)
  info=json.loads(subprocess.check_output([str(img),"info","--output=json",str(disk)],env=env))
  if info.get("format")!="qcow2" or info.get("virtual-size")!=16*1024**3 or info.get("backing-filename"):raise RuntimeError("Unexpected disk metadata")
+ # Confirm every virtual byte resolves to zero, before attaching this new
+ # private disk to the guest. This is stronger than blkid's exit status.
+ extents=json.loads(subprocess.check_output([str(img),"map","--output=json",str(disk)],env=env))
+ end=0
+ for extent in extents:
+  if extent.get("start")!=end or not extent.get("zero") or extent.get("data") or extent.get("present"):raise RuntimeError("New disk contains a nonzero or allocated data extent")
+  end+=extent["length"]
+ if end!=16*1024**3:raise RuntimeError("Unexpected virtual extent coverage")
+ print("WINMONY_HOST_NEW_QCOW2_ALL_ZERO_VERIFIED",flush=True)
  cmd=[str(exe),"-L",str(qemu/"share/qemu"),"-machine","virt","-accel","tcg,thread=multi,tb-size=128","-cpu","cortex-a76","-smp","2","-m","768","-kernel",str(kernel),"-initrd",str(initrd),"-append","modules=loop,squashfs,sd-mod,usb-storage quiet console=tty0 console=ttyAMA0","-drive",f"if=none,id=cd,media=cdrom,format=raw,readonly=on,file={iso}","-device","virtio-scsi-pci","-device","scsi-cd,drive=cd","-drive",f"if=none,id=data,format=qcow2,file={disk}","-device","virtio-blk-pci,drive=data,serial=WINMONYDATA","-drive",f"if=none,id=probe,format=raw,readonly=on,file=fat:{offline.as_posix()}","-device","virtio-blk-pci,drive=probe","-display","none","-serial","stdio","-monitor","none","-nic","none","-no-reboot"]
  print(f"ISOLATED_DISK={disk}\nSERIAL_LOG={log}",flush=True)
  proc=subprocess.Popen(cmd,cwd=lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
@@ -120,6 +147,7 @@ def main():
  threading.Thread(target=reader,daemon=True).start()
  ansi=re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])"); prompt="localhost:~#"; trusted=False; deadline=time.monotonic()+900
  with log.open("xb") as out:
+  decoder=codecs.getincrementaldecoder("utf-8")("replace")
   def wait(predicate,timeout):
    buf=""; end=min(deadline,time.monotonic()+timeout)
    while time.monotonic()<end:
@@ -127,7 +155,7 @@ def main():
     except queue.Empty:
      if proc.poll() is not None:break
      continue
-    out.write(b);out.flush();buf=ansi.sub("",buf+b.decode("utf-8","replace")).replace("\r","")[-150000:]
+    out.write(b);out.flush();buf=ansi.sub("",buf+decoder.decode(b)).replace("\r","")[-150000:]
     value=predicate(buf)
     if value is not None:return value,buf
    raise RuntimeError("Guest serial timeout or exit: "+buf[-1500:])
