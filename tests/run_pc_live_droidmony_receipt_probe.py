@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse, json, os, pathlib, queue, re, subprocess, threading, time, sys, socket
 from serial_receipt import tagged_command, completed_receipt
+from qmp_capture import capture_qmp_screenshot
 from storage_only_plan import storage_only_plan,native_display_plan
 from mesa_software_plan import prepare_mesa_software,mesa_stage_plan
 from bms_trace_plan import trace_bms_plan, READ_ONLY_ACTIONS
@@ -193,18 +194,8 @@ def main():
             workflow.event('services','in_progress','原版鸿蒙启动已提交；持续采集实时服务和桌面状态，无需反复重启。')
             try:
                 if cli.storage_only:raise RuntimeError('Storage-only run: no graphics capture')
-                with socket.create_connection(('127.0.0.1',qmp_port),timeout=10) as conn:
-                    conn.settimeout(15); file=conn.makefile('rwb');json.loads(file.readline())
-                    for seq,command,arguments in [(1,'qmp_capabilities',None),(2,'screendump',{'filename':str(workflow.STATE/'pc-live-droidmony-receipt-diagnostic.ppm').replace('\\','/')})]:
-                        request={'execute':command,'id':seq}
-                        if arguments:request['arguments']=arguments
-                        file.write((json.dumps(request)+'\r\n').encode());file.flush()
-                        while True:
-                            got=json.loads(file.readline())
-                            if got.get('id')==seq:
-                                if 'error' in got:raise RuntimeError(str(got['error']))
-                                break
-                    print('PC_DISPLAY_DIAGNOSTIC_SCREENSHOT_SAVED',flush=True)
+                capture_qmp_screenshot(qmp_port,workflow.STATE/'pc-live-droidmony-receipt-diagnostic.ppm')
+                print('PC_DISPLAY_DIAGNOSTIC_SCREENSHOT_SAVED',flush=True)
             except Exception as e:print('DISPLAY_CAPTURE_FAILED',str(e),flush=True)
             # Only scoped guest actions from this local test request file are allowed.
             root=workflow.STATE
