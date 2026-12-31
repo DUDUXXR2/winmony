@@ -1,5 +1,21 @@
 # PC BMS 诊断记录（2026-12-31）
 
+## 保存与恢复
+
+运行 --trace-bms 或 --profile-owner 的客体时，在另一个已配置 D 盘临时目录的终端运行以下命令。工具只连接本机 QMP，检查客体名称、磁盘设备、容量和临时层深度。备份完成并通过 qemu-img check 后才会从 .partial 改名。
+
+```powershell
+& D:\Anaconda\python.exe -B tests/save_pc_checkpoint.py
+```
+
+记下 PC_CHECKPOINT 输出的文件名。完整磁盘副本含本地软件实例密钥，应留在私有实验目录。在线备份仅具备断电一致性。容器检查通过不保证 ext4 已干净卸载或主副库同步。用 Linux 在单独副本上回放 ext4 日志后，再读取数据库和 WAL。
+
+上一实例完全退出后，将下面的示例文件名替换为实际输出。只接受实验目录中的检查点文件名，不能传入其他路径。--checkpoint 强制使用临时写入层，正常挂载时的日志回放不会修改检查点。--minutes 设置观察窗口，默认 30 分钟，范围 1 至 180 分钟。进程退出时临时层会丢弃，需要保留进度时请在退出前再次另存。
+
+```powershell
+& D:\Anaconda\python.exe -B tests/run_pc_live_droidmony_fresh_probe.py --profile-owner --checkpoint bms-1234567890123456789-20261231-120000.qcow2 --minutes 90
+```
+
 ## 隔离复现
 
 在项目根目录用 PowerShell 运行。先确认没有其他实例占用相同串口回执、脚本和数据盘，另存上一次 console.log。需要已经准备好的本地固件、独立软件实例、工具链和 runtime-probe 目录。

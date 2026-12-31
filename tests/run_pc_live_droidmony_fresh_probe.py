@@ -4,7 +4,24 @@ import json, os, pathlib, queue, re, subprocess, threading, time, sys, socket
 BASE=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(BASE))
 import workflow
 from partition_paths import configured_overflow, verify_image_path
-from desktop import LocalConfig, ANSI
+from pc_capabilities import require_pc
+from local_config import LocalConfig, ANSI
+
+EARLY_FILTER = 'Rdb|RDB|Sqlite|SQLite|bmsdb|CreateTable|no such table|rebuild|BMSInstaller|render_service/|kill.*foundation'
+
+def early_filter():
+    if len(EARLY_FILTER.encode('utf-8')) > 127:
+        raise ValueError('Guest hilog -e accepts at most 127 bytes')
+    return EARLY_FILTER
+
+def select_disk(directory, checkpoint):
+    if checkpoint is not None and not re.fullmatch(r'bms-[0-9]{19}-(?:copy|[0-9]{8}-[0-9]{6})\.qcow2', checkpoint):
+        raise ValueError('Expected the filename of a local PC BMS checkpoint')
+    name = checkpoint or 'winmony-desktop-data-fscrypt-clean.qcow2'
+    disk = (directory / name).resolve(strict=True)
+    if disk.parent != directory.resolve() or disk.name != name or ',' in str(disk):
+        raise RuntimeError('Unexpected virtual data disk')
+    return disk
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
@@ -12,9 +29,14 @@ def main():
                         help='capture early RDB logs on a temporary data disk overlay')
     parser.add_argument('--profile-owner', action='store_true',
                         help='test directory ownership on the temporary overlay only')
+    parser.add_argument('--checkpoint', help='PC BMS backup filename, always boot with temporary writes')
+    parser.add_argument('--minutes', type=int, default=30, help='live guest observation time, 1 to 180 minutes')
     options = parser.parse_args()
-    trace = options.trace_bms or options.profile_owner
+    if not 1 <= options.minutes <= 180:
+        parser.error('Expected 1 to 180 minutes')
+    trace = options.trace_bms or options.profile_owner or options.checkpoint is not None
     cfg=LocalConfig();exe,args=cfg.command(mapped=True);root=cfg.lab/'winmony-data'/'pc'/'partitions'
+    require_pc(exe)
     import hashlib
     direct=cfg.lab/'images'/'alpine-direct-boot'
     for fn,sha in [('vmlinuz-virt','76c75d9e2f489ff3616ab70108891d4a5966e5dd96065a4bd17f0738c213e85a'),('initramfs-virt','ffaef9a2cdd0bb32a5605a79e7fdf4135f5b86c298eb0fd85ceb72498620e7c5')]:
@@ -31,11 +53,14 @@ def main():
         mode=x.get('filesystem')
         if mode not in ('erofs','ext4'):raise RuntimeError('Unrecognized filesystem')
         args+=['-drive',f'if=none,id=part{i},format=raw,readonly=on,file={p}','-device',f'virtio-blk-pci,drive=part{i}']
-    data_disk=(root.parent/'winmony-desktop-data-fscrypt-clean.qcow2').resolve(strict=True)
-    if data_disk.parent!=root.parent.resolve() or ',' in str(data_disk):raise RuntimeError('Unexpected virtual data disk')
+    data_disk=select_disk(root.parent, options.checkpoint)
     qi=json.loads(subprocess.check_output([str(cfg.qemu/'bin'/'qemu-img.exe'),'info','--output=json',str(data_disk)],env={**os.environ,'PATH':str(cfg.qemu/'bin')+os.pathsep+os.environ.get('PATH','')},text=True))
     if qi.get('format')!='qcow2' or qi.get('virtual-size')!=16*1024**3 or qi.get('backing-filename'):raise RuntimeError('Unexpected data disk format')
     blank=qi.get('actual-size')==197120
+    if options.checkpoint:
+        if blank:
+            raise RuntimeError('Cannot resume an empty checkpoint')
+        subprocess.run([str(cfg.qemu/'bin'/'qemu-img.exe'),'check','-q',str(data_disk)],check=True)
     transient = ',snapshot=on' if trace else ''
     args+=['-drive',f'if=none,id=winmonydata,format=qcow2,file={data_disk}{transient}','-device','virtio-blk-pci,drive=winmonydata,serial=WINMONYDATACLEAN']
     data_dev='/dev/vd'+chr(ord('b')+len(images))
@@ -76,6 +101,13 @@ def main():
             echo WINMONY_SIGNAL_TRACE_ENABLED || echo WINMONY_SIGNAL_TRACE_UNAVAILABLE
         fi
         echo WINMONY_BEFORE_INIT_METADATA
+        for d in system vendor chip_prod sys_prod; do
+            for f in $(grep -lE '((stop|restart|reset) +foundation|/system/bin/render_service)' "$d"/etc/init/*.cfg 2>/dev/null); do
+                [ -f "$f" ] || continue
+                echo "WINMONY_SERVICE_POLICY=$f"
+                grep -E '"name"|on-restart|onrestart|critical|restart |reset |stop |start |render_service|foundation|timeout' "$f" | cut -c1-240
+            done
+        done
         for p in /data/service/el1/public/profiles /data/service/el1/public/bms/bundle_manager_service; do
             ls -ldn "/tmp/hmroot$p" || true
             timeout 15 /mnt/msh-bms-trace /tmp/hmroot /system/bin/toybox toybox ls -ldn "$p" || true
@@ -87,12 +119,13 @@ def main():
             umask 077
             for i in $(seq 1 120); do
                 if pidof hilogd >/dev/null; then
-                    timeout 1500 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'Rdb|RDB|Sqlite|SQLite|bmsdb|CreateTable|BmsRdb|BMSRdb|BundleMgrService|no such table|rebuild|BMSCommon|BMSInstaller|render_service/.*([Ee]xit|[Ww]atchdog|[Tt]imeout|[Rr]estart)|[Kk]ill.*foundation' 2>&1 | head -c 4194304 > /tmp/bms-init.log
+                    timeout 1500 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e '@EARLY_FILTER@' 2>&1 | head -c 4194304 > /tmp/bms-init.log
+                    grep -q 'CODE: -44' /tmp/bms-init.log && break
                     [ "$(wc -c </tmp/bms-init.log)" -gt 2048 ] && break
                 fi
                 sleep 1
             done
-        ) </dev/null >/tmp/bms-monitor.log 2>&1 &""")
+        ) </dev/null >/tmp/bms-monitor.log 2>&1 &""".replace('@EARLY_FILTER@',early_filter()))
     script.write_text('\n'.join(lines)+'\n',encoding='utf-8',newline='\n')
     q=queue.Queue();proc=subprocess.Popen([exe]+args,cwd=cfg.lab,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     def reader():
@@ -173,6 +206,14 @@ def main():
             request_file=root/'live-guest-request.json'
             receipt_file=root/'live-guest-receipt.json'
             available={
+                'install_failures':"""timeout 45 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -z 150 -e 'TransactInstalldCmd|install system bundle fail|internal processing failed|Check singleton|InstallBundle finished|sceneboard' | tail -n 100 | cut -c1-270""",
+                'install_services':"""ps | grep -Ei 'installd|installs|accountmgr|foundation|render_service'; tr '<' '\\n' </tmp/run/kmsg | grep -Ei 'installd|\\binstalls\\b' | tail -n 35 | cut -c1-240""",
+                'user_install_events':"""timeout 40 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -z 120 -e 'GetOsAccountType|Check singleton|userId .*invalid|ActivateOsAccount|CreateOsAccount|sceneboard|settingsdata' | tail -n 80 | cut -c1-300""",
+                'boot_milestones':"""tr '<' '\\n' </tmp/run/kmsg | grep -E 'SA:(401|550|200|5003)( |$)|bootevent\\.(bms|account|launcher|wms|renderservice|boot\\.completed)' | tail -n 70 | cut -c1-250""",
+                'account_paths':"""for d in /tmp/hmroot/data/service/el1/public/account /tmp/hmroot/data/service/el1/public/account/osAccount /tmp/hmroot/data/service/el2/100 /tmp/hmroot/data/app/el1/100 /tmp/hmroot/data/app/el2/100; do ls -ldn "$d"; done""",
+                'restart_context':r"""tr '<' '\n' </tmp/run/kmsg | grep -E -B 25 -A 12 'Child process (render_service|foundation)\(' | head -n 120 | cut -c1-220""",
+                'rs_fault':"""grep -iE 'render_service|watchdog|vulkan|swiftshader|EGL|foundation' /tmp/init.log /tmp/run/rt.log | tail -n 80 | cut -c1-250""",
+                'rs_hilog':"""timeout 45 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1 | grep -iE 'render_service/|RSMain|RSRender|RSInit|RSSystem|RenderService' | tail -n 90 | cut -c1-280""",
                 'render_early':"""grep -Ei 'render_service/|kill.*foundation' /tmp/bms-init.log | tail -n 60""",
                 'service_policy':"""for f in /tmp/hmroot/system/etc/init/*foundation*.cfg /tmp/hmroot/system/etc/init/*render_service*.cfg; do echo "$f"; grep -iE 'onrestart|restart |critical|timeout|start |stop |foundation|render_service' "$f" | head -n 35; done""",
                 'service_signals':"""grep '^WMSIG ' /tmp/run/rt.log | tail -n 50; grep -E 'foundation|render_service|sa_main' /sys/kernel/tracing/instances/winmony/trace | tail -n 50""",
@@ -229,7 +270,7 @@ def main():
             }
             tag=str(time.time_ns())
             (root/'live-guest-session.json').write_text(json.dumps({'run':tag,'qmp_port':qmp_port,'qemu_pid':proc.pid,'active':True,'trace_bms':trace,'profile_owner':options.profile_owner}),encoding='utf-8')
-            last_id=None;until=time.monotonic()+1800;next_sample=0
+            last_id=None;until=time.monotonic()+60*options.minutes;next_sample=0
             try:
                 while proc.poll() is None and time.monotonic()<until and not serial_broken:
                     if request_file.exists():
