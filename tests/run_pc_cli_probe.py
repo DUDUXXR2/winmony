@@ -3,6 +3,7 @@ from __future__ import annotations
 import json, os, pathlib, queue, re, subprocess, threading, time, sys
 BASE=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(BASE))
 import workflow
+from partition_paths import configured_overflow, verify_image_path
 from desktop import LocalConfig, ANSI
 def main():
     cfg=LocalConfig();exe,args=cfg.command(mapped=True);root=cfg.lab/'winmony-data'/'pc'/'partitions'
@@ -10,8 +11,8 @@ def main():
     if raw['source_sha256']!=record['sha256'] or raw['profile']!='pc':raise RuntimeError('Partition receipt mismatch')
     images=[x for x in raw['images'] if x['name']=='system'];allowed={'system','chip_prod','sys_prod','vendor','anco_hmos','cust','version'}
     for i,x in enumerate(images):
-        name=x['name'];p=pathlib.Path(x['path']).resolve(strict=True)
-        if name not in allowed or p.parent!=root.resolve() or p.name!=name+'.img' or p.stat().st_size!=x['bytes'] or ',' in str(p):raise RuntimeError('Unsafe image mapping')
+        name=x['name'];p=verify_image_path(root,x,configured_overflow())
+        if name not in allowed:raise RuntimeError('Unsafe image mapping')
         mode=x.get('filesystem')
         if mode not in ('erofs','ext4'):raise RuntimeError('Unrecognized filesystem')
         args+=['-drive',f'if=none,id=part{i},format=raw,readonly=on,file={p}','-device',f'virtio-blk-pci,drive=part{i}']

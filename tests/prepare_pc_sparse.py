@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse, ctypes, hashlib, json, os, pathlib, shutil, sys, zipfile
 ROOT=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
 import prepare,workflow
+from partition_paths import configured_overflow, location
 PAGE=64*1024
 ZERO=bytes(PAGE)
 RESERVE=10*1024**3
@@ -87,6 +88,7 @@ def apply(record,source,lab,plan):
     if not root.resolve().is_relative_to(lab):raise RuntimeError("Partition directory escapes lab")
     manifest=root/"verified-images.json"
     if manifest.exists():raise RuntimeError("Manifest already exists; verify rather than overwrite")
+    overrides=configured_overflow()
     lock=workflow.STATE/"prepare-pc.lock";lock.parent.mkdir(exist_ok=True)
     with lock.open("x",encoding="utf-8") as f:f.write(str(os.getpid()))
     before=source.stat();records=[]
@@ -95,21 +97,28 @@ def apply(record,source,lab,plan):
             rows=prepare.read_table(f,z.getinfo("update.bin").file_size)
             selected=[r for r in rows if r[0] in prepare.SELECTED and r[1]>0]
             if set(estimates)!={r[0] for r in selected}:raise RuntimeError("Plan partitions differ")
-            remaining_alloc=0
+            remaining_alloc={}
+            locations={}
             for name,n,expected in selected:
                 e=estimates[name];b=e["allocation_upper_bound"]
                 if e.get("bytes")!=n or e.get("sha256")!=expected or not isinstance(b,int) or b<0 or b>((n+PAGE-1)//PAGE)*PAGE or b%PAGE:raise RuntimeError("Invalid plan entry")
-                if not (root/(name+".img")).exists():remaining_alloc+=b
-            if shutil.disk_usage(root).free<remaining_alloc+RESERVE+MARGIN:raise RuntimeError("Not enough D: space even with conservative sparse allocation")
+                output=location(root,name,overrides)
+                locations[name]=output
+                volume=output.anchor
+                if not output.exists():remaining_alloc[volume]=remaining_alloc.get(volume,0)+b
+            def check_space():
+                for volume,need in remaining_alloc.items():
+                    if shutil.disk_usage(volume).free<need+RESERVE+MARGIN:raise RuntimeError("Not enough reserved space on "+volume)
+            check_space()
             for name,n,expected in rows:
                 if name not in estimates:prepare.consume(f,n);continue
-                output=root/(name+".img")
+                output=locations[name]
                 if output.exists():
                     if output.stat().st_size!=n or prepare.hash_file(output)!=expected:raise RuntimeError("Existing output mismatch: "+name)
                     fs=prepare.filesystem_type(output);prepare.consume(f,n)
                 else:
-                    if shutil.disk_usage(root).free<remaining_alloc+RESERVE+MARGIN:raise RuntimeError("D: reserve no longer sufficient")
-                    temp=root/(name+".img.sparse-part")
+                    check_space()
+                    temp=output.with_suffix(".img.sparse-part")
                     if temp.exists():raise RuntimeError("Incomplete sparse output preserved: "+name)
                     dg=hashlib.sha256();left=n;allocated=0
                     print("SPARSE_PREPARE",name,n,flush=True)
@@ -123,8 +132,8 @@ def apply(record,source,lab,plan):
                         sink.finish()
                     if dg.hexdigest()!=expected or temp.stat().st_size!=n or prepare.hash_file(temp)!=expected:raise RuntimeError("Sparse output digest/length mismatch")
                     fs=prepare.filesystem_type(temp)
-                    if shutil.disk_usage(root).free<RESERVE:raise RuntimeError("D: reserve exceeded")
-                    os.rename(temp,output);remaining_alloc-=estimates[name]["allocation_upper_bound"]
+                    if shutil.disk_usage(output.parent).free<RESERVE:raise RuntimeError("Volume reserve exceeded")
+                    os.rename(temp,output);remaining_alloc[output.anchor]-=estimates[name]["allocation_upper_bound"]
                     print("SPARSE_PARTITION_VERIFIED",name,fs,expected,flush=True)
                 records.append({"name":name,"bytes":n,"sha256":expected,"filesystem":fs,"path":str(output)})
             if f.read(1):raise RuntimeError("Unexpected trailing bytes")

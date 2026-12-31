@@ -6,6 +6,7 @@ from storage_only_plan import storage_only_plan
 from bms_trace_plan import trace_bms_plan, READ_ONLY_ACTIONS
 BASE=pathlib.Path(__file__).resolve().parents[1];sys.path.insert(0,str(BASE))
 import workflow
+from partition_paths import configured_overflow, verify_image_path
 from local_config import LocalConfig, ANSI
 def main():
     sys.stdout.reconfigure(errors='backslashreplace')
@@ -26,8 +27,8 @@ def main():
     if raw['source_sha256']!=record['sha256'] or raw['profile']!='pc':raise RuntimeError('Partition receipt mismatch')
     images=raw['images'];allowed={'system','chip_prod','sys_prod','vendor','anco_hmos','cust','version'}
     for i,x in enumerate(images):
-        name=x['name'];p=pathlib.Path(x['path']).resolve(strict=True)
-        if name not in allowed or p.parent!=root.resolve() or p.name!=name+'.img' or p.stat().st_size!=x['bytes'] or ',' in str(p):raise RuntimeError('Unsafe image mapping')
+        name=x['name'];p=verify_image_path(root,x,configured_overflow())
+        if name not in allowed:raise RuntimeError('Unsafe image mapping')
         with p.open('rb') as f:
             if hashlib.file_digest(f,'sha256').hexdigest()!=x['sha256']:raise RuntimeError('Partition SHA256 changed: '+name)
         mode=x.get('filesystem')

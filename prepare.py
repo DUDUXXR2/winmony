@@ -4,6 +4,7 @@ Only named userland filesystem partitions are copied; no bootloader, TEE or devi
 from __future__ import annotations
 import argparse, hashlib, json, os, pathlib, re, shutil, struct, time, zipfile
 import workflow
+from partition_paths import configured_overflow, verify_image_path
 BASE=pathlib.Path(__file__).resolve().parent
 SELECTED={'system','sys_prod','chip_prod','vendor','anco_hmos','cust','version','product','odm'}
 BLOCK=4<<20
@@ -57,6 +58,19 @@ def main():
     lab=pathlib.Path(config['lab_root']).resolve();data=lab/'winmony-data'/profile/'partitions'
     if not data.resolve().is_relative_to(lab) or data.drive.upper()!='D:':raise RuntimeError('运行数据必须位于独立 D 盘实验目录')
     data.mkdir(parents=True,exist_ok=True);manifest=data/'verified-images.json'
+    overrides=configured_overflow(config)
+    if overrides:
+        # Do not accidentally duplicate a deliberately split sparse preparation.
+        if not manifest.is_file():
+            raise RuntimeError("Explicit split storage is configured: run tests/prepare_pc_sparse.py (scan, then --apply)")
+        current=json.loads(manifest.read_text(encoding="utf-8"))
+        if current.get("source_sha256")!=record["sha256"] or current.get("profile")!=profile:
+            raise RuntimeError("Existing split partition manifest mismatch")
+        for row in current["images"]:
+            p=verify_image_path(data,row,overrides)
+            if hash_file(p)!=row["sha256"]:raise RuntimeError("Existing split partition changed: "+row["name"])
+        print("VERIFIED_EXISTING_SPLIT_PARTITIONS",len(current["images"]),manifest,flush=True)
+        return
     lock=workflow.STATE/'prepare-pc.lock';lock.parent.mkdir(exist_ok=True)
     # Exclusive lock: crashes leave a marker that must be examined rather than duplicated.
     with lock.open('x',encoding='utf-8') as lk:lk.write(str(os.getpid()))

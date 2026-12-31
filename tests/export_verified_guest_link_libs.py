@@ -7,6 +7,7 @@ from pathlib import Path
 import argparse,codecs,hashlib,json,os,queue,re,subprocess,sys,threading,time,uuid
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
 import workflow
+from partition_paths import configured_overflow, verify_image_path
 from run_pc_isolated_fscrypt_probe import verified,ISO
 from serial_receipt import tagged_command,completed_receipt
 
@@ -28,8 +29,7 @@ def main():
     tag=uuid.uuid4().hex[:12];out=lab/"firmware-link-inputs"/tag;out.mkdir(parents=True,exist_ok=False)
     srcs={};lines=["#!/bin/sh","set -eu","set -o pipefail","mkdir -p /tmp/parts"]
     for i,x in enumerate(images):
-        name=x["name"];p=Path(x["path"]).resolve(strict=True)
-        if p.parent!=root.resolve() or p.name!=name+".img" or p.stat().st_size!=x["bytes"] or "," in str(p):raise RuntimeError("Untrusted image path")
+        name=x["name"];p=verify_image_path(root,x,configured_overflow())
         if sha(p)!=x["sha256"]:raise RuntimeError("Partition digest mismatch: "+name)
         fs=x["filesystem"]
         if fs not in ("erofs","ext4"):raise RuntimeError("Unrecognized filesystem")
