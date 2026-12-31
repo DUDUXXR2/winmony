@@ -14,6 +14,8 @@ def main():
     ap.add_argument('--data-disk', required=True, type=pathlib.Path)
     ap.add_argument('--storage-only', action='store_true', help='Run original storage/HUKS/account diagnostics without graphics integration or desktop claims')
     ap.add_argument('--trace-bms',action='store_true',help='Run original init with read-only tracing and a temporary QEMU data write layer; do not change the persistent data disk')
+    ap.add_argument('--memory-mib',type=int,help='Explicit guest memory while preserving host reserve')
+    ap.add_argument('--vcpus',type=int,help='Explicit TCG CPU count while preserving host reserve')
     cli=ap.parse_args()
     cfg=LocalConfig();cfg.msh=cfg.lab/'runtime-probe'/'msh-spm-bootstrap';exe,args=cfg.command(mapped=True);root=cfg.lab/'winmony-data'/'pc'/'partitions'
     import hashlib
@@ -45,7 +47,7 @@ def main():
     data_dev='/dev/vd'+chr(ord('b')+len(images))
     args+=['-device','virtio-gpu-pci','-device','virtio-keyboard-pci','-device','virtio-mouse-pci'];
     with socket.socket() as reserve:reserve.bind(('127.0.0.1',0));qmp_port=reserve.getsockname()[1]
-    args+=['-qmp',f'tcp:127.0.0.1:{qmp_port},server=on,wait=off'];args[args.index('-cpu')+1]='cortex-a76';hostfree=__import__('host_resources').discover().available_mib; guest_mem=2304 if hostfree>=4608 else 1792 if hostfree>=3000 else 1536; args[args.index('-m')+1]=str(guest_mem); args[args.index('-accel')+1]='tcg,thread=multi,tb-size=128' if hostfree<3000 else 'tcg,thread=multi,tb-size=256'; print('WINMONY_HOSTFREE_MIB',hostfree,'GUEST_MIB',guest_mem,flush=True);args[args.index('-smp')+1]='4';env=os.environ.copy();env['PATH']=str(cfg.qemu/'bin')+os.pathsep+env.get('PATH','');env['TEMP']=str(cfg.temp);env['TMP']=str(cfg.temp)
+    args+=['-qmp',f'tcp:127.0.0.1:{qmp_port},server=on,wait=off'];args[args.index('-cpu')+1]='cortex-a76';host=__import__('host_resources').discover();hostfree=host.available_mib; guest_mem=cli.memory_mib if cli.memory_mib is not None else (2304 if hostfree>=4608 else 1792 if hostfree>=3000 else 1536); guest_cpus=cli.vcpus if cli.vcpus is not None else 4; assert 1024<=guest_mem<=min(8192,host.memory_mib//2,hostfree-2048), 'Guest memory exceeds host reserve'; assert 1<=guest_cpus<=min(8,max(1,host.logical_cpus-2)), 'Guest vCPU count exceeds host reserve'; args[args.index('-m')+1]=str(guest_mem); args[args.index('-accel')+1]='tcg,thread=multi,tb-size=128' if hostfree<3000 else 'tcg,thread=multi,tb-size=256'; print('WINMONY_HOSTFREE_MIB',hostfree,'GUEST_MIB',guest_mem,'GUEST_VCPUS',guest_cpus,flush=True);args[args.index('-smp')+1]=str(guest_cpus);env=os.environ.copy();env['PATH']=str(cfg.qemu/'bin')+os.pathsep+env.get('PATH','');env['TEMP']=str(cfg.temp);env['TMP']=str(cfg.temp)
     workflow.event('services','in_progress','六个 PC 分区镜像SHA已验证，启动离线客体进行只读挂载')
     model=record['model'];assert re.fullmatch(r'[A-Z0-9-]{3,24}',model), 'invalid firmware model'
     script=cfg.lab/'runtime-probe'/('pc-live-droidmony-receipt-trace-probe.sh' if cli.trace_bms else 'pc-live-droidmony-receipt-probe.sh'); lines=['#!/bin/sh','set -e','mkdir -p /tmp/parts /tmp/hmroot']
@@ -187,6 +189,10 @@ def main():
                 'boot_params':'for k in bootevent.boot.completed bootevent.launcher.ready bootevent.renderservice.ready; do echo KEY=$k; timeout 5 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/param param get "$k" 2>&1 | tail -n 3; done',
             }
             available.update({k:v for k,v in READ_ONLY_ACTIONS.items() if cli.trace_bms or k in ('service_policy','foundation_exit')})
+            available["init_errors"] = r"""echo WINMONY_INIT_STDERR; tail -n 100 /tmp/init.log | cut -c1-300; echo WINMONY_INIT_EARLY_ERRORS; tr '<' '\n' < /tmp/run/kmsg | grep -iE 'init.*(fail|error|warning|exit|timeout)' | tail -n 140 | cut -c1-300"""
+            available["service_processes"] = """ps | grep -Ei 'init|foundation|storage|huks|accountmgr|useriam|appspawn|samgr|render_service'; free -m; cat /proc/swaps; echo WINMONY_EXACT_RUNTIME_LOG; ls -l /tmp/init.log /tmp/run/rt.log /tmp/run/kmsg"""
+            available["account_dump"] = r"""(t=$(mktemp /tmp/winmony-account.XXXXXX) || exit 1; timeout 30 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/acm acm dump -a > "$t" 2>&1; rc=$?; head -n 90 "$t"; rm -f "$t"; exit "$rc")"""
+
             if cli.storage_only:
                 available['status']='ps | grep -Ei "foundation|storage|huks|accountmgr|useriam|appspawn|samgr"'
             tag=str(time.time_ns())
