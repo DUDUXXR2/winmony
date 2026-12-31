@@ -28,7 +28,7 @@ def main():
     library=sysroot/"usr/lib"
     builtins=library/"gcc/aarch64-alpine-linux-musl/15.2.0/libgcc.a"
     if not builtins.is_file():raise RuntimeError("Missing guest-verified official libgcc static builtins")
-    spec={"guest_display_bridge.c":"guest-display-bridge","guest_input_bridge.c":"guest-input-bridge","guest_elf_vdi_symbols.c":"guest-vdi-elf-symbols","guest_virtgpu_capabilities.c":"guest-virtgpu-capabilities","guest_fscrypt_v1_probe.c":"guest-fscrypt-v1-probe","guest_fscrypt_policy_report.c":"guest-fscrypt-policy-report"}
+    spec={"guest_display_bridge.c":"guest-display-bridge","guest_input_bridge.c":"guest-input-bridge","guest_elf_vdi_symbols.c":"guest-vdi-elf-symbols","guest_virtgpu_capabilities.c":"guest-virtgpu-capabilities","guest_fscrypt_v1_probe.c":"guest-fscrypt-v1-probe","guest_fscrypt_policy_report.c":"guest-fscrypt-policy-report","guest_render_fault_probe.c":"guest-render-fault-probe"}
     outputs={}
     for source,out in spec.items():
         obj=build/(out+".o");exe=build/out
