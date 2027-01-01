@@ -1,5 +1,5 @@
 import unittest
-from bms_trace_plan import trace_bms_plan, BEFORE_INIT, AFTER_INIT, ACCOUNT_MONITOR, SCENE_MONITOR, SCENE_NATIVE_MONITOR, READ_ONLY_ACTIONS
+from bms_trace_plan import trace_bms_plan, BEFORE_INIT, AFTER_INIT, ACCOUNT_MONITOR, SCENE_MONITOR, READ_ONLY_ACTIONS
 
 class TracePlanTests(unittest.TestCase):
     def test_only_init_is_replaced(self):
@@ -15,14 +15,17 @@ class TracePlanTests(unittest.TestCase):
         cmd="env PATH=/system/bin:/bin:/sbin /mnt/msh-spm-bootstrap 1/tmp/hmroot /system/bin/init /bin/init --second-stage 0 >/tmp/init.log 2>&1 &"
         out=trace_bms_plan([cmd,"echo INIT_PID=$!"],scene_monitor=True)
         self.assertIn(SCENE_MONITOR,out)
-        self.assertIn(SCENE_NATIVE_MONITOR,out)
-        self.assertIn("CreateBundleAndDataDir",SCENE_NATIVE_MONITOR)
-        self.assertIn("[ -s /tmp/scene-install.log ]",SCENE_MONITOR)
-        self.assertIn("CheckCriticalAppAreInstalled",SCENE_MONITOR)
-        self.assertIn("head -c 2097152",SCENE_MONITOR)
-        self.assertIn("foundation/BMS",READ_ONLY_ACTIONS["scene_install_trace"])
-        self.assertIn("CODE_CRYPTO",READ_ONLY_ACTIONS["scene_install_trace"])
-        self.assertIn("scene-install-error.log",SCENE_MONITOR)
+        self.assertEqual(out.count(SCENE_MONITOR),1)
+        self.assertIn("hilog -x",SCENE_MONITOR)
+        self.assertIn("rc=$?",SCENE_MONITOR)
+        self.assertIn('head -c "$left"',SCENE_MONITOR)
+        for term in ("installs/BMSInstalld", "OpenEncryptionHandle", "foundation/BMS", "CODE_CRYPTO", "SoEncr",
+                     "CreateBundleAndDataDir", "CheckCriticalAppAreInstalled",
+                     "UpdateBundleInstallState", "grep -viE", "credential"):
+            self.assertIn(term,SCENE_MONITOR)
+        for action in ("scene_install_trace","scene_native_trace"):
+            self.assertIn("/tmp/scene-install.log",READ_ONLY_ACTIONS[action])
+        self.assertIn("needReInstall",READ_ONLY_ACTIONS["scene_install_trace"])
         self.assertNotIn("bm install",SCENE_MONITOR)
     def test_fail_closed_on_unknown_init(self):
         with self.assertRaises(RuntimeError):trace_bms_plan(["echo INIT_PID=$!"])

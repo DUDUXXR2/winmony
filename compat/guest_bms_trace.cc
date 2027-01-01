@@ -145,6 +145,27 @@ static const char *account_db_scope(const char *p) {
 }
 // Fixed path classes only; never expose installed names, data contents, IDs,
 // or credential paths from the actual original bundle manager.
+#ifdef WINMONY_INSTALLS_CWD
+// The original installer opens a system library relative to the guest root.
+// Check both lookups through the normal runtime before selecting a cwd.
+// Do not change the loader, its namespaces, file metadata or syscall results.
+static constexpr char installs_lib[]="/system/lib64/libcode_crypto_metadata_process_utils.z.so";
+static i64 installs_access(const char *name) {
+    u64 args[9]={(u64)-100,(u64)name,4,0,0,0,0,0,439};
+    return go(args);
+}
+extern "C" void winmony_installs_cwd() {
+    if(ids.e!=3060 || (ns && ns->rl))return;
+    i64 relative=installs_access(installs_lib+1);
+    i64 absolute=installs_access(installs_lib);
+    say("WMINSTALLS pid=%d relative=%d absolute=%d\n",(u64)mypid(),relative,absolute);
+    if(relative!=-ENOENT || absolute!=0)return;
+    u64 args[9]={(u64)"/",0,0,0,0,0,0,0,49};
+    i64 result=go(args);
+    say("WMINSTALLS pid=%d chdir=%d recheck=%d\n",(u64)mypid(),result,installs_access(installs_lib+1));
+}
+#endif
+
 static const char *bms_install_scope(const char *p) {
     if(!p)return nullptr;
     if(eq(p,"/system/lib64/libcode_crypto_metadata_process_utils.z.so"))return "codecrypto-lib";
@@ -187,6 +208,14 @@ static void observe_install_paths(u64 *x,i64 result) {
     if(result>=0&&nr!=56)return;
     const char *arg=(const char*)x[1];
     if(result>=0&&arg&&*arg!='/'&&!account_under(arg,"system/app/SceneBoard")&&!account_under(arg,"system/app/SettingsData")&&!eq(arg,"system/lib64/libcode_crypto_metadata_process_utils.z.so")&&!eq(arg,"SceneBoard.hap")&&!eq(arg,"SettingsData.hap")&&!eq(arg,"libcode_crypto_metadata_process_utils.z.so"))return;
+#ifdef WINMONY_INSTALLS_CWD
+    if(ids.e==3060 && arg && eq(arg,installs_lib+1)) {
+        char cwd[512];
+        i64 len=sc(17,(u64)cwd,sizeof(cwd));
+        say("WMINSTALLS pid=%d tid=%d nr=%d rc=%d at_root=%d\n",
+            (u64)mypid(),sc(N_gettid),nr,result,(u64)(len>0 && eq(cwd,root)));
+    }
+#endif
     const char *scope=scoped_at((i64)(i32)x[0],arg,bms_install_scope);
     if(!scope)return;
     // Observe failures and actual source/metadata-library opens, not all app file IO.

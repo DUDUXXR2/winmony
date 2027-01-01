@@ -37,7 +37,10 @@ def main():
     p.add_argument("--trace-account-owner",action="store_true",help="Experimental upstream directory ownership mapping for verified storage categories")
     p.add_argument("--trace-profile-owner",action="store_true",help="Build the isolated original main profile-owner runtime with scoped account DB observations")
     p.add_argument("--output-dir",type=pathlib.Path,help="Separate candidate directory under the lab")
-    a=p.parse_args();
+    p.add_argument("--installs-cwd",action="store_true",help="Check original installs service working directory on a separate profile-owner candidate")
+    a=p.parse_args()
+    if a.installs_cwd and not (a.trace_profile_owner and a.output_dir):
+        raise RuntimeError("Requires profile-owner trace and separate output directory")
     if a.trace_profile_owner and (not a.trace_bms or a.trace_storage or a.trace_account_owner):raise RuntimeError("Profile owner requires only BMS trace")
     llvm=a.llvm.resolve(strict=True); lab=a.lab.resolve(strict=True)
     if llvm.drive.upper()!="D:" or lab.drive.upper()!="D:":raise RuntimeError("D: paths required")
@@ -61,6 +64,7 @@ def main():
         extra=["-DWINMONY_STORAGE_TRACE"] if (a.trace_storage or a.trace_account_owner) and unit=="sys" else []
         if a.trace_account_owner and unit=="sys":extra.append("-DWINMONY_ACCOUNT_OWNER")
         if a.trace_profile_owner and unit=="sys":extra.append("-DWINMONY_PROFILE_OWNER")
+        if a.installs_cwd and unit in ("main","sys"):extra.append("-DWINMONY_INSTALLS_CWD")
         run(cxx,*FLAGS,*extra,"-c",source,"-o",build/(unit+".o"))
     run(clang,"-target","aarch64-linux-gnu","-c",SOURCE/"entry.S","-o",build/"entry.o")
     binary=build/("msh-account-owner" if a.trace_account_owner else "msh-storage-trace" if a.trace_storage else "msh-bms-owner" if a.trace_profile_owner else "msh-bms-trace" if a.trace_bms else "msh-spm-bootstrap")
@@ -71,7 +75,7 @@ def main():
     if entry!=0x2000010000:raise RuntimeError("Unexpected runtime symbol address")
     receipt={"compiler":version.splitlines()[0],"binary_sha256":sha(binary),"rt_entry":hex(entry),
              "source_sha256":{f.name:sha(f) for f in sorted(SOURCE.iterdir()) if f.suffix in (".cc",".h",".S")},
-             "guest_execution_verified":False,"trace_bms":a.trace_bms,"trace_storage":a.trace_storage,"trace_account_owner":a.trace_account_owner,"trace_profile_owner":a.trace_profile_owner}
+             "installs_cwd":a.installs_cwd,"guest_execution_verified":False,"trace_bms":a.trace_bms,"trace_storage":a.trace_storage,"trace_account_owner":a.trace_account_owner,"trace_profile_owner":a.trace_profile_owner}
     if a.trace_bms or a.trace_storage or a.trace_account_owner:receipt["diagnostic_source_sha256"]=sha(trace_source)
     final=dest/binary.name
     if final.exists():raise RuntimeError("Existing runtime not overwritten; inspect "+str(binary))

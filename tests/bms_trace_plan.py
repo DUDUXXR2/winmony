@@ -49,44 +49,40 @@ ACCOUNT_MONITOR = r"""(
     done
 ) </dev/null >/tmp/account-monitor.log 2>&1 &"""
 
-# The actual BMS OnCreateNewUser reported SceneBoard absence, so preserve
-# original installer messages for those exact system bundles before ring turnover.
+# Use a single finite reader. A socket failure or an empty ring at startup
+# must not end observation. Filter outside hilog to retain installd messages.
 SCENE_MONITOR = r"""(
     umask 077
-    for i in $(seq 1 120); do
-        if pidof hilogd >/dev/null; then
-            timeout 7200 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'SceneBoard|sceneboard|SettingsData|settingsdata|ProcessBundleInstallStatus|CheckCriticalAppAreInstalled' 2>/tmp/scene-install-error.log |
-                head -c 2097152 > /tmp/scene-install.log
-            [ -s /tmp/scene-install.log ] && break
-        fi
-        sleep 1
+    set +e
+    dst=/tmp/scene-install.log
+    : > "$dst"
+    for i in $(seq 1 1200); do
+        if ! pidof hilogd >/dev/null; then sleep 3; continue; fi
+        left=$((4194304 - $(wc -c < "$dst")))
+        [ "$left" -gt 512 ] || break
+        (
+            timeout 24 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -x 2>&1
+            echo "WM_SCENE_SAMPLE i=$i rc=$?"
+        ) | grep -iE 'WM_SCENE_SAMPLE|Socket client init failed|foundation/BMS|foundation/Bundle|installd/|installs/BMSInstalld|CODE_CRYPTO|CodeCrypto|/BMSInstaller' |
+            grep -iE 'WM_SCENE_SAMPLE|Socket client init failed|sceneboard|settingsdata|CheckCriticalAppAreInstalled|CreateBundleAndDataDir|UpdateBundleInstallState|ProcessBundleInstallStatus|ExtractModule|NativeLibs|SoEncr|EncryptedSo|CheckEncryption|OpenEncryptionHandle|TransactInstalldCmd|code_crypto|CodeCrypto|dlopen|dlsym|hapPath|[Ee]xtractor|[Ff]sConfig' |
+            grep -viE 'password|passcode|token|secret|credential|key value|key material' |
+            cut -c1-420 | head -c "$left" >> "$dst"
+        sleep 4
     done
 ) </dev/null >/tmp/scene-install-monitor.log 2>&1 &"""
 
-# Generic original installer stage messages are correlated by timestamp/TID
-# with the separate exact SceneBoard query. Keep both regexes short.
-SCENE_NATIVE_MONITOR = r"""(
-    umask 077
-    for i in $(seq 1 120); do
-        if pidof hilogd >/dev/null; then
-            timeout 7200 /mnt/msh-spm-bootstrap /tmp/hmroot /system/bin/hilog hilog -e 'CreateBundleAndDataDir|ExtractModule|CheckSoEncryption|CODE_CRYPTO|checkSoEncryptedFunc' 2>/tmp/scene-native-error.log |
-                head -c 2097152 > /tmp/scene-native.log
-            [ -s /tmp/scene-native.log ] && break
-        fi
-        sleep 1
-    done
-) </dev/null >/tmp/scene-native-monitor.log 2>&1 &"""
-
+# Keep the readback small enough for the serial channel. Preserve the worker
+# context around a SceneBoard failure even when later packages fill the ring.
 READ_ONLY_ACTIONS = {
-    "scene_native_trace": """if test -r /tmp/scene-native.log; then echo WINMONY_ORIGINAL_NATIVE_INSTALL; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-native.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 25 | cut -c1-340; echo WINMONY_ORIGINAL_NATIVE_RECENT; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-native.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | tail -n 60 | cut -c1-340; else echo WINMONY_NATIVE_CAPTURE_UNAVAILABLE; fi; if test -s /tmp/scene-native-error.log; then echo WINMONY_NATIVE_MONITOR_STATUS; grep -iE 'invalid|regex|length|argument|failed|error' /tmp/scene-native-error.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 8 | cut -c1-200; fi; true""",
-    "scene_install_trace": """if test -r /tmp/scene-install.log; then echo WINMONY_ORIGINAL_SCENE_INSTALL; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-install.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 50 | cut -c1-340; echo WINMONY_ORIGINAL_SCENE_RECENT; grep -iE 'foundation/BMS|foundation/Bundle|CODE_CRYPTO' /tmp/scene-install.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | tail -n 80 | cut -c1-340; else echo WINMONY_SCENE_CAPTURE_UNAVAILABLE; fi; if test -s /tmp/scene-install-error.log; then echo WINMONY_SCENE_MONITOR_STATUS; grep -iE 'invalid|regex|length|argument|failed|error' /tmp/scene-install-error.log | grep -viE 'password|passcode|token|secret|credential|key value|key material' | head -n 8 | cut -c1-200; fi; true""",
+    "scene_native_trace": r"""f=/tmp/scene-install.log; if test -r "$f"; then grep '^WM_SCENE_SAMPLE' "$f" | tail -n 3; grep -iE 'Socket client init failed|SoEncr|EncryptedSo|CheckEncryption|OpenEncryptionHandle|TransactInstalldCmd|CODE_CRYPTO|CodeCrypto|dlopen|dlsym|hapPath|extractor|NativeLibs|ExtractModule' "$f" | tail -n 70; else echo WINMONY_NATIVE_CAPTURE_UNAVAILABLE; fi; true""",
+    "scene_install_trace": r"""f=/tmp/scene-install.log; if test -r "$f"; then grep -iE -B 24 -A 3 '(needReInstall|DeleteBundleInfo|ProcessMainBundleInstallFailed).*com\.ohos\.sceneboard' "$f" | tail -n 80; grep -iE 'sceneboard|settingsdata|CheckCriticalAppAreInstalled' "$f" | tail -n 24; else echo WINMONY_SCENE_CAPTURE_UNAVAILABLE; fi; true""",
     "account_init_early": """if test -r /tmp/account-init.log; then echo WINMONY_ACCOUNT_FIRST_SAMPLES; grep -iE 'accountmgr/|storage_daemon/|storage_manager/' /tmp/account-init.log | head -n 130 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
     "account_init_type": """if test -r /tmp/account-init.log; then grep -iE 'GetOsAccountType|TEE|accountType|4194355|Create.*Account|Init.*Account|PrepareUser|ActivateUser' /tmp/account-init.log | awk '!seen[$0]++' | head -n 100 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
     "account_init_latest": """if test -r /tmp/account-init.log; then grep -iE 'accountmgr/|storage_daemon/|storage_manager/' /tmp/account-init.log | tail -n 90 | cut -c1-320; else echo WINMONY_ACCOUNT_CAPTURE_UNAVAILABLE; fi""",
     "service_policy": """for f in /tmp/hmroot/system/etc/init/*foundation*.cfg /tmp/hmroot/system/etc/init/*render_service*.cfg; do test -f "$f" || continue; echo "$f"; grep -iE 'onrestart|restart |critical|timeout|start |stop |foundation|render_service' "$f" | head -n 45; done""",
     "foundation_exit": r"""tr '<' '\n' < /tmp/run/kmsg | grep -Ei 'foundation|render_service' | grep -Ei 'exit|died|signal|timeout|restart|kill|watchdog|crash' | tail -n 60 | cut -c1-300""",
     "service_signals": """grep '^WMSIG ' /tmp/run/rt.log | tail -n 50; if test -r /sys/kernel/tracing/instances/winmony/trace; then grep -E 'foundation|render_service|sa_main' /sys/kernel/tracing/instances/winmony/trace | tail -n 50; else echo WINMONY_SIGNAL_TRACE_UNAVAILABLE; fi""",
-    "bms_install_calls": """echo WINMONY_BMS_INSTALL_PATH_METADATA; grep '^WMBMSPATH ' /tmp/run/rt.log | tail -n 140; true""",
+    "bms_install_calls": """echo WINMONY_BMS_INSTALL_PATH_METADATA; for p in $(pidof installs); do if test "/proc/$p/cwd" -ef /tmp/hmroot; then echo WM_INSTALLS_ROOT pid=$p same=1; elif test -d "/proc/$p/cwd"; then echo WM_INSTALLS_ROOT pid=$p same=0; fi; done; grep '^WMINSTALLS ' /tmp/run/rt.log | tail -n 14; grep '^WMBMSPATH ' /tmp/run/rt.log | tail -n 140; true""",
     "account_db_calls": """echo WINMONY_ACCOUNT_DB_METADATA_ONLY; grep '^WMACCOUNTDB ' /tmp/run/rt.log | tail -n 120; true""",
     "bms_recent_calls": """grep '^WMFS ' /tmp/run/rt.log | tail -n 100""",
     "bms_first_errors": """if test -r /tmp/bms-init.log; then grep -iE 'foundation/|bmsdb' /tmp/bms-init.log | grep -iE ' [EWF] |fail|error|rebuild|createTable' | head -n 110; else echo WINMONY_BMS_EARLY_LOG_UNAVAILABLE; fi""",
@@ -105,5 +101,4 @@ def trace_bms_plan(lines,scene_monitor=False):
     result.insert(i+4,ACCOUNT_MONITOR)
     if scene_monitor:
         result.insert(i+5,SCENE_MONITOR)
-        result.insert(i+6,SCENE_NATIVE_MONITOR)
     return result
